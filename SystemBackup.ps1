@@ -228,7 +228,7 @@ function Convert-TargetToExFat($Vol) {
     return $new
 }
 
-function Set-DefenderSkip([bool]$On, [string[]]$Paths = @()) {
+function Set-DefenderSkip([bool]$On, [string[]]$Paths = @(), [bool]$WithDism = $true) {
     # Nimmt waehrend des Backups NUR dism.exe und die Backup-Ordner (Ziel/Zwischenlager) vom
     # Echtzeit-Virenscan aus. Sonst scannt der Defender jede gelesene Datei und jedes geschriebene
     # Image mit - das Backup wird extrem langsam. Danach wird alles wieder entfernt.
@@ -240,7 +240,7 @@ function Set-DefenderSkip([bool]$On, [string[]]$Paths = @()) {
             $pref  = Get-MpPreference -ErrorAction Stop
             $added = @()
             $proc  = "$env:SystemRoot\System32\Dism.exe"
-            if (@($pref.ExclusionProcess) -notcontains $proc) {
+            if ($WithDism -and @($pref.ExclusionProcess) -notcontains $proc) {
                 Add-MpPreference -ExclusionProcess $proc -ErrorAction Stop
                 $added += "P|$proc"
             }
@@ -251,7 +251,8 @@ function Set-DefenderSkip([bool]$On, [string[]]$Paths = @()) {
             }
             if ($added) {
                 Add-Content -LiteralPath $marker -Value $added
-                Write-Log "Virenscanner: DISM und Backup-Ordner fuer die Dauer des Backups ausgenommen (Rest des PCs bleibt geschuetzt)."
+                if ($WithDism) { Write-Log "Virenscanner: DISM und Backup-Ordner fuer die Dauer des Backups ausgenommen (Rest des PCs bleibt geschuetzt)." }
+                else { Write-Log "Virenscanner: Zielordner $($Paths -join ', ') voruebergehend ausgenommen (Rest des PCs bleibt geschuetzt)." }
             }
         } elseif (Test-Path -LiteralPath $marker) {
             foreach ($l in Get-Content -LiteralPath $marker) {
@@ -921,8 +922,12 @@ function Export-Drivers {
         Remove-Item -LiteralPath $dest -Recurse -Force
     } elseif (-not (Confirm-Yes "Treiber nach $dest speichern?")) { return }
     [void][IO.Directory]::CreateDirectory($dest)
+    # Nur den Zielordner (nicht PowerShell selbst!) waehrend des Exports vom Virenscan ausnehmen
+    $skipAv = Confirm-Yes 'Zielordner waehrend des Exports vom Virenscan ausnehmen (schneller, danach automatisch wieder aus)?'
+    if ($skipAv) { Set-DefenderSkip $true @($dest) $false }
     Write-Host 'Exportiere Treiber (1-5 Min.) ...'
-    $list = @(Export-WindowsDriver -Online -Destination $dest)
+    try { $list = @(Export-WindowsDriver -Online -Destination $dest) }
+    finally { if ($skipAv) { Set-DefenderSkip $false } }
     $size = (Get-ChildItem -LiteralPath $dest -Recurse -File | Measure-Object Length -Sum).Sum
     Write-Host ("FERTIG: {0} Treiber, {1} in {2}" -f $list.Count, (Format-GB $size), $dest) -ForegroundColor Green
 }
