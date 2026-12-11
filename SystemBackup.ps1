@@ -452,6 +452,17 @@ function Select-StagingDir([string]$TargetLetter, [int64]$NeedStage) {
     return "$($v.DriveLetter):\SystemBackup_tmp"
 }
 
+function Get-CloudRoots {
+    # Alle bei Windows registrierten Cloud-Sync-Ordner (OneDrive, SharePoint-Bibliotheken, Dropbox,
+    # Google Drive, iCloud ...), fuer alle Benutzer. Die liegen oft NICHT unter "OneDrive*".
+    $base = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager'
+    $roots = foreach ($k in @(Get-ChildItem -LiteralPath $base -ErrorAction SilentlyContinue)) {
+        $u = Get-ItemProperty -LiteralPath (Join-Path $k.PSPath 'UserSyncRoots') -ErrorAction SilentlyContinue
+        if ($u) { $u.PSObject.Properties | Where-Object { $_.Name -notlike 'PS*' -and $_.Value -is [string] } | ForEach-Object { $_.Value.TrimEnd('\') } }
+    }
+    @($roots | Where-Object { $_ -match '^[A-Za-z]:\\.' } | Sort-Object -Unique)
+}
+
 function Find-BigFiles([string]$Root, [int64]$Min) {
     # Sucht Dateien ab $Min Bytes. Folgt keinen Verknuepfungen (Junctions), ueberspringt gesperrte Ordner.
     $skip = @('pagefile.sys', 'hiberfil.sys', 'swapfile.sys')
@@ -546,10 +557,24 @@ function Start-SystemBackup {
         $L = [string]$v.DriveLetter
         $used = [int64]($v.Size - $v.SizeRemaining)
         [pscustomobject]@{
-            Vol = $v; Letter = $L; Used = $used; Est = [int64]0; Excl = @(); ExclFull = @()
+            Vol = $v; Letter = $L; Used = $used; Est = [int64]0; Excl = @(); ExclFull = @(); CloudFull = @()
             IsSystem = ($L -eq [string]$env:SystemDrive[0]); Base = if ($L -eq $main) { 'image' } else { "data_$L" }
         }
     })
+    # Cloud-Sync-Ordner (OneDrive, SharePoint, Dropbox ...) immer ausschliessen: Dateien, die nur in
+    # der Cloud liegen, kann DISM aus der Schattenkopie nicht laden -> Abbruch mit Code 6.
+    # Die Daten liegen ja in der Cloud und kommen nach der Anmeldung auf dem neuen PC wieder.
+    $cloud = @(Get-CloudRoots)
+    foreach ($it in $items) {
+        foreach ($c in $cloud) {
+            if ($c.Length -gt 3 -and $c.StartsWith("$($it.Letter):\", [StringComparison]::OrdinalIgnoreCase)) {
+                $it.Excl += '\' + $c.Substring(3)
+                $it.CloudFull += $c
+            }
+        }
+    }
+    foreach ($it in $items) { foreach ($c in $it.CloudFull) { Write-Host "Cloud-Ordner wird nicht gesichert (liegt in der Cloud): $c" -ForegroundColor DarkYellow } }
+
     # Sehr grosse Dateien (ab 30 GB) optional vom Backup ausschliessen
     Select-BigFiles $items
 
@@ -633,6 +658,7 @@ function Start-SystemBackup {
     if ($staged) { Write-Log "Zwischenlager: $stageDir" }
     Write-Log "Modus: $(if ($fast) { 'Schnell (/Compress:fast)' } else { 'Normal (/Compress:max)' })$(if ($useEsd) { ' + stark komprimiert (ESD)' })"
     foreach ($it in $items) { foreach ($x in $it.ExclFull) { Write-Log "NICHT im Backup (vom Benutzer ausgeschlossen): $x" Yellow } }
+    foreach ($it in $items) { foreach ($x in $it.CloudFull) { Write-Log "NICHT im Backup (Cloud-Ordner, liegt in der Cloud): $x" } }
     if ($skipAv) { Set-DefenderSkip $true @($outDir, $(if ($staged) { $stageDir })) }
     Set-UsbSuspend $true
     try {

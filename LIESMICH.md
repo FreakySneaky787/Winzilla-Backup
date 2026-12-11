@@ -67,7 +67,7 @@ Fehlt dann immer noch ein Treiber, ihn von der Support-Seite des Herstellers lad
 - Die zurückgespielten Laufwerke bekommen beim ersten Start normalerweise wieder ihren alten Buchstaben (D:, E: …). Falls nicht, in der **Datenträgerverwaltung** ändern (Rechtsklick auf Start → Datenträgerverwaltung).
 - Die Ziel-Festplatte muss mindestens so gross sein wie der **belegte** Platz auf C: plus die weiteren Laufwerke.
 - Das Backup ist **nicht verschlüsselt**, auch wenn auf dem PC BitLocker aktiv war. Den Stick deshalb sicher aufbewahren.
-- Nicht ins Image kommen Auslagerungsdatei, Ruhezustandsdatei, Papierkorb, Windows\Temp und der Windows-Update-Download-Cache.
+- Nicht ins Image kommen Auslagerungsdatei, Ruhezustandsdatei, Papierkorb, Windows\Temp und der Windows-Update-Download-Cache. **Cloud-Ordner** (OneDrive, SharePoint-Bibliotheken, Dropbox usw.) werden automatisch erkannt und ausgelassen. Ihre Daten liegen in der Cloud und kommen nach der Anmeldung auf dem neuen PC wieder. Dateien, die nur in der Cloud liegen, würden das Backup sonst mit Code 6 abbrechen.
 
 ## Fehlersuche
 - Backup: `\SystemBackup\backup_<Datum>.log` und `dism_backup_<Datum>.log`
