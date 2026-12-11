@@ -3,7 +3,7 @@
 Sichert das komplette Windows-Laufwerk **C:** mit Programmen, Benutzern und Einstellungen als komprimiertes Image (`image.wim`) auf einen USB-Stick oder eine externe Festplatte. Auf Wunsch werden **weitere Laufwerke** (D:, E: …) mitgesichert. Das Image kann auf demselben oder einem anderen PC zurückgespielt werden. Dafür werden nur Windows-Bordmittel verwendet (VSS, DISM, diskpart, bcdboot).
 
 ## Was man braucht
-- **Einen USB-Stick**, der etwa **60 % des belegten Platzes auf C:** fasst, plus 2 GB. Mehr nicht, das Script macht ihn selbst bootfähig. Es ist kein Media Creation Tool nötig.
+- **Einen USB-Stick**, der etwa **50 % des belegten Platzes auf C:** fasst (das Script rechnet es vorher genau aus), plus 2 GB. Mehr nicht, das Script macht ihn selbst bootfähig. Es ist kein Media Creation Tool nötig.
 
 ## 1. Boot-Stick + Backup erstellen (auf dem alten PC)
 1. Stick anschliessen.
@@ -14,7 +14,7 @@ Sichert das komplette Windows-Laufwerk **C:** mit Programmen, Benutzern und Eins
    Danach fragt das Skript, ob **weitere Laufwerke** mitgesichert werden sollen. Buchstaben eingeben (z. B. `D` oder `D E`) oder einfach Enter für nur C:.
    Dann folgen zwei Optionen:
    - **Sehr große Dateien suchen (j/n):** Das Skript zeigt Dateien ab 30 GB, z. B. virtuelle Maschinen oder die WSL-Festplatte `ext4.vhdx`, und kann sie **vom Backup ausschließen**. **Achtung:** Ausgeschlossene Dateien fehlen nach einem Restore endgültig. Auf dem PC selbst wird nichts gelöscht.
-   - **Modus:** `1` = Normal (kleinstes Image, langsam) oder `2` = **Schnell** (etwa 2–3× schneller, Image ca. 20–30 % größer, ohne starke Komprimierung).
+   - **Modus:** `1` = Normal (kleinstes Image, langsam) oder `2` = **Schnell** (etwa 2–3× schneller, Image ca. 10–20 % größer, ohne starke Komprimierung).
    Auf die Frage **„Stark komprimieren?“** mit `j` antworten, wenn der Platz knapp ist. Das Backup wird dann etwa 25–35 % kleiner (ESD-Format), dauert aber 1–2 Stunden länger. Danach mit `j` bestätigen.
    Reicht der Platz auf dem Ziel nicht für den ganzen Ablauf, bietet das Skript ein **Zwischenlager** an: Das große Image entsteht zuerst auf einem anderen Laufwerk mit genug Platz (z. B. C:) und wird danach verkleinert aufs Ziel geschrieben. Auf dem Ziel muss dann nur Platz für das fertige Backup sein. Das Zwischenlager wird am Ende automatisch gelöscht.
    Ist das Ziel ein anderes Laufwerk mit **FAT32**, z. B. ein neuer Stick, bietet das Skript an, es auf **exFAT** umzuformatieren. Dazu `JA` eintippen. **Dabei wird alles auf dem Laufwerk gelöscht.** Danach funktionieren die starke Komprimierung und grosse Dateien auch dort. Ohne Umformatieren wird das Image in 4-GB-Teile aufgeteilt.

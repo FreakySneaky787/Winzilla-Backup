@@ -463,6 +463,33 @@ function Get-CloudRoots {
     @($roots | Where-Object { $_ -match '^[A-Za-z]:\\.' } | Sort-Object -Unique)
 }
 
+function Get-SkippedSize([string]$Letter, [bool]$System, [string[]]$CloudRoots) {
+    # Wie viel vom belegten Platz kommt gar nicht ins Image? (siehe New-ExclusionConfig)
+    # Nur fuer die Schaetzung - ein Fehler hier darf nie das Backup verhindern.
+    $r = "${Letter}:\"
+    $sum = [int64]0
+    foreach ($f in 'pagefile.sys', 'hiberfil.sys', 'swapfile.sys') {
+        $i = Get-Item -LiteralPath "$r$f" -Force -ErrorAction SilentlyContinue
+        if ($i) { $sum += $i.Length }
+    }
+    $dirs = @($CloudRoots)
+    if ($System) {
+        $dirs += @("${r}Windows\Temp", "${r}Windows\SoftwareDistribution\Download", "${r}Windows.old", "${r}Windows\Minidump")
+        $dirs += @(Get-ChildItem -LiteralPath "${r}Users" -Directory -Force -ErrorAction SilentlyContinue |
+                   ForEach-Object { "$($_.FullName)\AppData\Local\Temp"; "$($_.FullName)\AppData\Local\CrashDumps" })
+        $dmp = Get-Item -LiteralPath "${r}Windows\MEMORY.DMP" -Force -ErrorAction SilentlyContinue
+        if ($dmp) { $sum += $dmp.Length }
+    }
+    foreach ($d in $dirs) {
+        if (-not (Test-Path -LiteralPath $d)) { continue }
+        # Nur-Cloud-Platzhalter (Offline/Recall-Attribute) belegen lokal keinen Platz -> nicht mitzaehlen
+        $s = (Get-ChildItem -LiteralPath $d -Recurse -File -Force -ErrorAction SilentlyContinue |
+              Where-Object { -not ([int64]$_.Attributes -band 0x441000) } | Measure-Object Length -Sum).Sum
+        if ($s) { $sum += [int64]$s }
+    }
+    $sum
+}
+
 function Find-BigFiles([string]$Root, [int64]$Min) {
     # Sucht Dateien ab $Min Bytes. Folgt keinen Verknuepfungen (Junctions), ueberspringt gesperrte Ordner.
     $skip = @('pagefile.sys', 'hiberfil.sys', 'swapfile.sys')
@@ -557,7 +584,7 @@ function Start-SystemBackup {
         $L = [string]$v.DriveLetter
         $used = [int64]($v.Size - $v.SizeRemaining)
         [pscustomobject]@{
-            Vol = $v; Letter = $L; Used = $used; Est = [int64]0; Excl = @(); ExclFull = @(); CloudFull = @()
+            Vol = $v; Letter = $L; Used = $used; Data = $used; Est = [int64]0; Excl = @(); ExclFull = @(); CloudFull = @()
             IsSystem = ($L -eq [string]$env:SystemDrive[0]); Base = if ($L -eq $main) { 'image' } else { "data_$L" }
         }
     })
@@ -582,18 +609,25 @@ function Start-SystemBackup {
     Write-Host ''
     Write-Host 'Wie soll gesichert werden?'
     Write-Host '  1 = Normal   - kleinstes Image, dauert lange'
-    Write-Host '  2 = Schnell  - ca. 2-3x schneller, Image dafuer ca. 20-30 % groesser'
+    Write-Host '  2 = Schnell  - ca. 2-3x schneller, Image dafuer ca. 10-20 % groesser'
     $fast = ((Read-Host 'Modus (1/2, Enter = 1)').Trim() -eq '2')
     $compress = if ($fast) { 'fast' } else { 'max' }
-    $factor   = if ($fast) { 0.75 } else { 0.6 }   # grobe Schaetzung nach Kompression
-    foreach ($it in $items) { $it.Est = [int64]($it.Used * $factor) }
+    # Erfahrungswert: Schnell-Modus ergab ca. 46-49 % der gesicherten Daten -> mit etwas Reserve
+    $factor   = if ($fast) { 0.55 } else { 0.5 }
+    Write-Host 'Berechne Platzbedarf (Temp, Auslagerungsdatei, Cloud-Ordner werden abgezogen) ...'
+    foreach ($it in $items) {
+        $skip = [int64]0
+        try { $skip = [int64](Get-SkippedSize $it.Letter $it.IsSystem $it.CloudFull) } catch { }
+        $it.Data = [int64][math]::Max(0, $it.Used - $skip)
+        $it.Est  = [int64]($it.Data * $factor)
+    }
 
     $estimate = [int64](($items | Measure-Object Est -Sum).Sum)
     $maxWim   = [int64](($items | Measure-Object Est -Maximum).Maximum)
     $esdEst   = [int64]($estimate * 0.7)
 
     Write-Host ''
-    foreach ($it in $items) { Write-Host ("Belegt auf {0}: {1}  -> Image ca. {2}" -f $it.Letter, (Format-GB $it.Used), (Format-GB $it.Est)) }
+    foreach ($it in $items) { Write-Host ("Belegt auf {0}: {1}, davon ins Backup ca. {2}  -> Image ca. {3}" -f $it.Letter, (Format-GB $it.Used), (Format-GB $it.Data), (Format-GB $it.Est)) }
     if ($fast) { Write-Host ("Schaetzung gesamt (Schnell-Modus): ca. {0}" -f (Format-GB $estimate)) }
     else { Write-Host ("Schaetzung gesamt: normal ca. {0}, stark komprimiert (ESD) ca. {1}" -f (Format-GB $estimate), (Format-GB $esdEst)) }
     Write-Host "Frei auf $drive : $(Format-GB $target.SizeRemaining)"
