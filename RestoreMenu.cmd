@@ -1,15 +1,15 @@
 @echo off
 rem ============================================================
-rem  RestoreMenu.cmd - startet automatisch beim Booten vom Boot-Stick
-rem  (liegt im boot.wim unter X:\Windows\System32, gestartet ueber winpeshl.ini)
+rem  RestoreMenu.cmd - starts automatically when booting from the boot stick
+rem  (lives in boot.wim under X:\Windows\System32, started via winpeshl.ini)
 rem ============================================================
 setlocal EnableExtensions
-title System-Restore Menue
+title System Restore Menu
 
 :menu
 cls
 echo ==============================================
-echo    SYSTEM-RESTORE  -  vom Boot-Stick gestartet
+echo    SYSTEM RESTORE  -  started from the boot stick
 echo ==============================================
 echo.
 set "SRCROOT="
@@ -19,36 +19,38 @@ for %%D in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do (
   if not defined SRCROOT if exist "%%D:\SystemBackup\image.swm" set "SRCROOT=%%D:"
 )
 set "BPC=?"
-set "BDATUM=?"
+set "BDATE=?"
 set "BLW=C:"
+rem DATUM = backups made with the old German version
 if defined SRCROOT if exist "%SRCROOT%\SystemBackup\info.txt" (
   for /f "usebackq tokens=1,* delims==" %%A in ("%SRCROOT%\SystemBackup\info.txt") do (
     if /i "%%A"=="PC" set "BPC=%%B"
-    if /i "%%A"=="DATUM" set "BDATUM=%%B"
+    if /i "%%A"=="DATE" set "BDATE=%%B"
+    if /i "%%A"=="DATUM" set "BDATE=%%B"
     if /i "%%A"=="VOL" call :addlw "%%B"
   )
 )
-rem Datum lesbar machen: 2026-12-03_1035 -> 03.12.2026 10:35
-if not "%BDATUM%"=="?" set "BDATUM=%BDATUM:~8,2%.%BDATUM:~5,2%.%BDATUM:~0,4% %BDATUM:~11,2%:%BDATUM:~13,2%"
+rem Make the date readable: 2026-12-03_1035 -> 2026-12-03 10:35
+if not "%BDATE%"=="?" set "BDATE=%BDATE:~0,10% %BDATE:~11,2%:%BDATE:~13,2%"
 if defined SRCROOT (
-  echo   Backup gefunden auf %SRCROOT%
-  echo     PC: %BPC%   Datum: %BDATUM%   Laufwerke: %BLW%
+  echo   Backup found on %SRCROOT%
+  echo     PC: %BPC%   Date: %BDATE%   Drives: %BLW%
 ) else (
-  echo   KEIN Backup gefunden.
-  echo   Stick/Festplatte mit dem Backup anschliessen und dann 0 waehlen.
+  echo   NO backup found.
+  echo   Connect the stick/disk with the backup, then choose 0.
 )
 echo.
-echo   1  Backup auf DIESEN PC zurueckspielen
-echo      (die gewaehlte Festplatte wird dabei komplett geloescht)
+echo   1  Restore the backup to THIS PC
+echo      (the chosen disk is completely erased)
 echo.
-echo   2  Windows-Wiederherstellung (Reparatur, Systemwiederherstellung)
-echo   3  Eingabeaufforderung (fuer Profis, mit  exit  zurueck)
-echo   4  Neu starten
-echo   5  Ausschalten
-echo   0  Laufwerke neu suchen (Stick erst jetzt eingesteckt?)
+echo   2  Windows recovery (repair, system restore)
+echo   3  Command prompt (for experts, back with  exit )
+echo   4  Restart
+echo   5  Shut down
+echo   0  Search drives again (stick plugged in just now?)
 echo.
 set "C="
-set /p "C=Auswahl: "
+set /p "C=Choice: "
 if "%C%"=="1" goto :restore
 if "%C%"=="2" goto :recenv
 if "%C%"=="3" goto :shell
@@ -57,18 +59,18 @@ if "%C%"=="5" goto :shutdown
 goto :menu
 
 :restore
-rem Bevorzugt die Restore.cmd neben dem Backup, sonst die im Boot-Image eingebaute
+rem Prefer the Restore.cmd next to the backup, otherwise the one built into the boot image
 set "RS=X:\Windows\System32\Restore.cmd"
 if defined SRCROOT if exist "%SRCROOT%\Restore.cmd" set "RS=%SRCROOT%\Restore.cmd"
 call "%RS%"
 goto :menu
 
 :recenv
-if exist X:\sources\recovery\recenv.exe (X:\sources\recovery\recenv.exe) else (echo Die Windows-Wiederherstellung ist auf diesem Stick nicht vorhanden. & pause)
+if exist X:\sources\recovery\recenv.exe (X:\sources\recovery\recenv.exe) else (echo The Windows recovery is not available on this stick. & pause)
 goto :menu
 
 :shell
-echo Mit  exit  geht es zurueck ins Menue.
+echo Type  exit  to go back to the menu.
 cmd /k
 goto :menu
 

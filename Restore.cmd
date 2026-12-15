@@ -1,21 +1,21 @@
 @echo off
 rem ============================================================
-rem  Restore.cmd - Spielt das System-Backup auf eine Festplatte zurueck
-rem  Start: Vom Boot-Stick booten -> Menue erscheint automatisch -> 1
-rem         (oder manuell in einer Eingabeaufforderung:  E:\Restore.cmd )
-rem  ACHTUNG: Die gewaehlte Ziel-Festplatte wird KOMPLETT geloescht!
-rem  Hinweis: In der Windows-Wiederherstellung gibt es kein findstr/choice/
-rem           powershell - darum nur einfache cmd-Befehle verwenden.
+rem  Restore.cmd - Writes the system backup back onto a disk
+rem  Start: boot from the boot stick -> the menu appears by itself -> 1
+rem         (or manually in a command prompt:  E:\Restore.cmd )
+rem  WARNING: The chosen target disk is COMPLETELY erased!
+rem  Note: the Windows recovery environment has no findstr/choice/
+rem        powershell - so only simple cmd commands are used.
 rem ============================================================
 setlocal EnableExtensions
-title System-Restore
+title System Restore
 cls
 echo =====================================
-echo        SYSTEM-RESTORE (einfach)
+echo        SYSTEM RESTORE
 echo =====================================
 echo.
 
-rem ---- 1) Backup suchen ----
+rem ---- 1) Find the backup ----
 set "SRC="
 set "MODE="
 for %%D in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do (
@@ -24,15 +24,20 @@ for %%D in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do (
   if not defined SRC if exist "%%D:\SystemBackup\image.swm" (set "SRC=%%D:\SystemBackup" & set "SRCDRV=%%D" & set "MODE=swm")
 )
 if not defined SRC (
-  echo FEHLER: Kein Backup gefunden ^(\SystemBackup\image.esd, image.wim oder image.swm^).
-  echo Ist der USB-Stick / die externe Festplatte angeschlossen?
-  goto :ende
+  echo ERROR: No backup found ^(\SystemBackup\image.esd, image.wim or image.swm^).
+  echo Is the USB stick / external disk connected?
+  goto :end
 )
 set "LOG=%SRC%\restore.log"
-call :log "Backup gefunden: %SRC% (Typ %MODE%)"
+call :log "Backup found: %SRC% (type %MODE%)"
 
-rem Buchstaben fuer Boot-Partition (bevorzugt S:) und Windows (bevorzugt W:) - gelten nur waehrend des Restores.
-rem Ist einer schon belegt (Kartenleser, Backup-Stick, verwaister Eintrag), wird ein anderer freier genommen.
+rem Driver folder: \Drivers (new) or \Treiber (old version of the tool)
+set "DRVROOT="
+if exist "%SRCDRV%:\Treiber\" set "DRVROOT=%SRCDRV%:\Treiber"
+if exist "%SRCDRV%:\Drivers\" set "DRVROOT=%SRCDRV%:\Drivers"
+
+rem Letters for the boot partition (preferably S:) and Windows (preferably W:) - only used during the restore.
+rem If one is already taken (card reader, backup stick, stale entry), another free one is used.
 set "HAVESUBST="
 if exist "%SystemRoot%\System32\subst.exe" set "HAVESUBST=1"
 set "PL="
@@ -46,11 +51,11 @@ set "WINL=%PL%"
 if not defined ESPL goto :letterconflict
 if not defined WINL goto :letterconflict
 
-rem Benoetigter Platz (schreibt das Backup-Script in info.txt)
+rem Space needed (written into info.txt by the backup script)
 set "NEEDGB="
 if exist "%SRC%\info.txt" for /f "usebackq tokens=1,2 delims==" %%A in ("%SRC%\info.txt") do if /i "%%A"=="NEEDGB" set "NEEDGB=%%B"
 
-rem Weitere gesicherte Laufwerke (Zeilen VOL=Buchstabe;Name;GB gebraucht;GB Originalgroesse;Datei)
+rem More backed-up drives (lines VOL=letter;label;GB needed;original GB;file)
 set "EXN=0"
 set "EXSEL=0"
 set "EXTRANEED=0"
@@ -61,61 +66,63 @@ if not "%EXN%"=="0" call :askvols
 set "TOTALNEED="
 if defined NEEDGB set /a TOTALNEED=NEEDGB+EXTRANEED
 
-rem Auf welcher Disk liegt das Backup? (diese darf nie Ziel sein)
+rem Which disk holds the backup? (it must never be the target)
 set "SRCDISK="
 (echo select volume %SRCDRV%& echo detail volume) > "%TEMP%\dp_vol.txt"
 for /f "tokens=1-3" %%A in ('diskpart /s "%TEMP%\dp_vol.txt"') do if "%%A"=="*" set "SRCDISK=%%C"
 
-rem ---- 2) UEFI pruefen ----
+rem ---- 2) Check UEFI ----
 wpeutil UpdateBootInfo >nul 2>&1
 set "FW="
 for /f "tokens=3" %%A in ('reg query HKLM\System\CurrentControlSet\Control /v PEFirmwareType 2^>nul') do set "FW=%%A"
 if "%FW%"=="0x2" goto :uefiok
-rem Zweiter Test (falls wpeutil fehlt): bootet die aktuelle Umgebung ueber .efi?
+rem Second test (if wpeutil is missing): does the current environment boot via .efi?
 set "BP=none"
 for /f "tokens=1,*" %%A in ('bcdedit /enum {current} 2^>nul') do if /i "%%A"=="path" set "BP=%%B"
 if /i "%BP:~-4%"==".efi" goto :uefiok
-echo WARNUNG: Der PC scheint NICHT im UEFI-Modus gestartet zu sein.
-echo Dieses Script unterstuetzt nur UEFI. Im BIOS/UEFI-Setup UEFI-Boot aktivieren.
+echo WARNING: The PC does NOT seem to be started in UEFI mode.
+echo This script only supports UEFI. Turn on UEFI boot in the BIOS/UEFI setup.
 set "GOON="
-set /p "GOON=Trotzdem weiter? (j/n): "
-if /i not "%GOON%"=="j" goto :ende
+set /p "GOON=Continue anyway? (y/n): "
+if /i "%GOON%"=="y" goto :uefiok
+if /i "%GOON%"=="j" goto :uefiok
+goto :end
 :uefiok
 
-rem ---- 3) Ziel-Festplatte waehlen ----
+rem ---- 3) Choose the target disk ----
 :pickdisk
 echo.
-echo Vorhandene Festplatten:
+echo Disks:
 echo list disk > "%TEMP%\dp_list.txt"
 diskpart /s "%TEMP%\dp_list.txt"
 echo.
-if defined SRCDISK echo Disk %SRCDISK% ist der Stick / die Festplatte mit dem Backup - NICHT waehlen!
-if defined TOTALNEED echo Das Ziel braucht mindestens %TOTALNEED% GB.
-echo Ziel-Festplatte fehlt in der Liste? Dann  T  eingeben (laedt Treiber aus \Treiber).
+if defined SRCDISK echo Disk %SRCDISK% is the stick / disk with the backup - do NOT choose it!
+if defined TOTALNEED echo The target needs at least %TOTALNEED% GB.
+echo Target disk not in the list? Then type  D  (loads drivers from the driver folder).
 set "DISK="
-set /p "DISK=Nummer der ZIEL-Festplatte: "
-if /i "%DISK%"=="T" goto :loaddrivers
-rem Nur Ziffern erlaubt (ohne findstr - das fehlt in der Windows-Wiederherstellung)
-if not defined DISK (echo Ungueltige Eingabe. & goto :ende)
-for /f "delims=0123456789" %%X in ("%DISK%") do (echo Ungueltige Eingabe. & goto :ende)
-rem Fuehrende Nullen weg ("01" -> "1"), sonst koennte die Backup-Disk-Sperre umgangen werden
+set /p "DISK=Number of the TARGET disk: "
+if /i "%DISK%"=="D" goto :loaddrivers
+rem Digits only (without findstr - it is missing in the Windows recovery environment)
+if not defined DISK (echo Invalid input. & goto :end)
+for /f "delims=0123456789" %%X in ("%DISK%") do (echo Invalid input. & goto :end)
+rem Remove leading zeros ("01" -> "1"), otherwise the backup disk lock could be bypassed
 :stripzero
 if not "%DISK%"=="0" if "%DISK:~0,1%"=="0" (set "DISK=%DISK:~1%" & goto :stripzero)
 
 if "%DISK%"=="%SRCDISK%" (
   echo.
-  echo FEHLER: Disk %DISK% enthaelt das Backup selbst und kann nicht das Ziel sein!
+  echo ERROR: Disk %DISK% contains the backup itself and cannot be the target!
   goto :pickdisk
 )
 
-rem Groesse der gewaehlten Disk ermitteln (Zeile mit * = ausgewaehlte Disk)
-rem Beispielzeile:  * Datentraeger 1    Online          476 GB      0 B        *
+rem Find the size of the chosen disk (line with * = selected disk)
+rem Example line:  * Disk 1    Online          476 GB      0 B        *
 set "DSIZE="
 set "DUNIT="
 (echo select disk %DISK%& echo list disk) > "%TEMP%\dp_sel.txt"
 for /f "tokens=1-6" %%A in ('diskpart /s "%TEMP%\dp_sel.txt"') do if "%%A"=="*" (set "DSIZE=%%E" & set "DUNIT=%%F")
 if not defined DSIZE (
-  echo FEHLER: Disk %DISK% gibt es nicht.
+  echo ERROR: There is no disk %DISK%.
   goto :pickdisk
 )
 set "DISKGB="
@@ -127,11 +134,11 @@ if not defined TOTALNEED goto :sizeok
 if not defined DISKGB goto :sizeok
 if %DISKGB% GEQ %TOTALNEED% goto :sizeok
 echo.
-echo FEHLER: Disk %DISK% ist zu klein ^(%DSIZE% %DUNIT%, gebraucht werden mind. %TOTALNEED% GB^).
+echo ERROR: Disk %DISK% is too small ^(%DSIZE% %DUNIT%, at least %TOTALNEED% GB needed^).
 goto :pickdisk
 :sizeok
 
-rem Groesse der Zusatz-Partitionen: wie im Original, wenn die Disk gross genug ist - sonst nur so gross wie noetig
+rem Size of the extra partitions: as in the original if the disk is big enough - otherwise only as big as needed
 set "USEORIG=0"
 set "EXTRAMB=0"
 if "%EXSEL%"=="0" goto :sizesdone
@@ -144,13 +151,13 @@ for /l %%i in (1,1,%EXN%) do call :calcvol %%i
 (echo select disk %DISK%& echo detail disk) > "%TEMP%\dp_detail.txt"
 diskpart /s "%TEMP%\dp_detail.txt"
 echo.
-echo !!! ALLE DATEN AUF DISK %DISK% (%DSIZE% %DUNIT%) WERDEN GELOESCHT !!!
+echo !!! ALL DATA ON DISK %DISK% (%DSIZE% %DUNIT%) WILL BE ERASED !!!
 set "OK="
-set /p "OK=Zum Fortfahren JA eintippen: "
-if /i not "%OK%"=="JA" (echo Abgebrochen. & goto :ende)
+set /p "OK=Type YES to continue: "
+if /i not "%OK%"=="YES" (echo Cancelled. & goto :end)
 
-rem ---- 4) Partitionieren (GPT/UEFI) ----
-call :log "Partitioniere Disk %DISK% (%DSIZE% %DUNIT%), weitere Laufwerke: %EXSEL% ..."
+rem ---- 4) Partition (GPT/UEFI) ----
+call :log "Partitioning disk %DISK% (%DSIZE% %DUNIT%), extra drives: %EXSEL% ..."
 (
   echo select disk %DISK%
   echo clean
@@ -166,11 +173,11 @@ call :log "Partitioniere Disk %DISK% (%DSIZE% %DUNIT%), weitere Laufwerke: %EXSE
 if not "%EXSEL%"=="0" call :partextras >> "%TEMP%\dp_part.txt"
 echo exit>> "%TEMP%\dp_part.txt"
 diskpart /s "%TEMP%\dp_part.txt" >> "%LOG%" 2>&1
-if errorlevel 1 (call :log "FEHLER beim Partitionieren." & goto :ende)
-if not exist %WINL%:\ (call :log "FEHLER: Laufwerk %WINL%: wurde nicht erstellt." & goto :ende)
+if errorlevel 1 (call :log "ERROR while partitioning." & goto :end)
+if not exist %WINL%:\ (call :log "ERROR: Drive %WINL%: was not created." & goto :end)
 
-rem ---- 5) Image zurueckspielen ----
-call :log "Spiele Windows auf %WINL%:\ zurueck (dauert eine Weile) ..."
+rem ---- 5) Restore the image ----
+call :log "Restoring Windows to %WINL%:\ (takes a while) ..."
 if "%MODE%"=="esd" (
   dism /Apply-Image /ImageFile:"%SRC%\image.esd" /Index:1 /ApplyDir:%WINL%:\ /LogPath:"%SRC%\dism_restore.log"
 ) else if "%MODE%"=="wim" (
@@ -178,43 +185,47 @@ if "%MODE%"=="esd" (
 ) else (
   dism /Apply-Image /ImageFile:"%SRC%\image.swm" /SWMFile:"%SRC%\image*.swm" /Index:1 /ApplyDir:%WINL%:\ /LogPath:"%SRC%\dism_restore.log"
 )
-if errorlevel 1 (call :log "FEHLER: DISM Apply fehlgeschlagen. Siehe %SRC%\dism_restore.log" & goto :ende)
+if errorlevel 1 (call :log "ERROR: DISM apply failed. See %SRC%\dism_restore.log" & goto :end)
 
-rem ---- 5b) Weitere Laufwerke zurueckspielen ----
+rem ---- 5b) Restore the extra drives ----
 if not "%EXSEL%"=="0" for /l %%i in (1,1,%EXN%) do call :applyvol %%i
 
-rem ---- 6) Kompatibilitaet mit anderer Hardware ----
-call :log "Kompatibilitaet: Festplatten-Treiber beim Start aktivieren ..."
+rem ---- 6) Compatibility with other hardware ----
+call :log "Compatibility: enabling disk drivers at startup ..."
 call :bootfix "%WINL%:\Windows\System32\config\SYSTEM"
 set "DRVDIR="
-if exist "%SRCDRV%:\Treiber\" call :pickdrv
+if defined DRVROOT call :pickdrv
 if defined DRVDIR (
-  call :log "Fuege Treiber aus %DRVDIR% ein ..."
-  dism /Image:%WINL%:\ /Add-Driver /Driver:"%DRVDIR%" /Recurse /LogPath:"%SRC%\dism_treiber.log" >> "%LOG%" 2>&1
-  if errorlevel 1 call :log "WARNUNG: Nicht alle Treiber passten ^(siehe dism_treiber.log^) - Restore laeuft weiter."
+  call :log "Adding drivers from %DRVDIR% ..."
+  dism /Image:%WINL%:\ /Add-Driver /Driver:"%DRVDIR%" /Recurse /LogPath:"%SRC%\dism_drivers.log" >> "%LOG%" 2>&1
+  if errorlevel 1 call :log "WARNING: Not all drivers fit ^(see dism_drivers.log^) - the restore continues."
 ) else (
-  call :log "Keine Zusatz-Treiber eingebaut."
+  call :log "No extra drivers added."
 )
 
-rem ---- 7) Bootfaehig machen ----
-call :log "Erstelle Boot-Eintraege ..."
+rem ---- 7) Make it bootable ----
+call :log "Creating boot entries ..."
 bcdboot %WINL%:\Windows /s %ESPL%: /f UEFI >> "%LOG%" 2>&1
-if errorlevel 1 (call :log "FEHLER: bcdboot fehlgeschlagen." & goto :ende)
+if errorlevel 1 (call :log "ERROR: bcdboot failed." & goto :end)
 
-call :log "=== RESTORE FERTIG ==="
-if defined EXFAIL echo ACHTUNG: Mindestens ein weiteres Laufwerk wurde nicht vollstaendig zurueckgespielt - siehe restore.log.
+call :log "=== RESTORE FINISHED ==="
+if defined EXFAIL echo WARNING: At least one extra drive was not restored completely - see restore.log.
 echo.
-echo Fertig! USB-Stick abziehen und eine Taste druecken zum Neustart.
+echo Done! After Windows has started on this PC:
+echo   connect the stick, run Start-Backup.bat from \Backup-Script
+echo   and choose option 7 "Finish the move" (activation, PC name, drivers).
+echo.
+echo Unplug the USB stick and press a key to restart.
 pause >nul
 wpeutil reboot 2>nul || exit
 goto :eof
 
 rem ------------------------------------------------------------
 :bootfix
-rem Schaltet die Windows-eigenen Festplatten-Treiber (AHCI, NVMe, Intel RST/VMD)
-rem auf "beim Booten laden". Verhindert meist INACCESSIBLE_BOOT_DEVICE auf anderer Hardware.
+rem Sets Windows' own disk drivers (AHCI, NVMe, Intel RST/VMD) to "load at boot".
+rem Usually prevents INACCESSIBLE_BOOT_DEVICE on other hardware.
 reg load HKLM\SB_SYS "%~1" >nul 2>&1
-if errorlevel 1 (call :log "WARNUNG: Registry des neuen Systems nicht ladbar - Schritt uebersprungen." & goto :eof)
+if errorlevel 1 (call :log "WARNING: Registry of the new system cannot be loaded - step skipped." & goto :eof)
 set "CSN=1"
 for /f "tokens=3" %%A in ('reg query HKLM\SB_SYS\Select /v Current 2^>nul') do set /a CSN=%%A
 set "CSK=HKLM\SB_SYS\ControlSet00%CSN%\Services"
@@ -222,10 +233,10 @@ for %%S in (storahci stornvme iaStorAVC iaStorVD iaStorAC iaStorV) do (
   reg query "%CSK%\%%S" >nul 2>&1 && (
     reg add "%CSK%\%%S" /v Start /t REG_DWORD /d 0 /f >nul 2>&1
     reg delete "%CSK%\%%S\StartOverride" /f >nul 2>&1
-    call :log "  %%S: wird beim Start geladen"
+    call :log "  %%S: loaded at startup"
   )
 )
-rem Alte Laufwerksbuchstaben der Zusatz-Laufwerke freigeben, damit Windows sie den neuen Partitionen gibt
+rem Release the old drive letters of the extra drives so Windows gives them to the new partitions
 if not "%EXSEL%"=="0" for /l %%i in (1,1,%EXN%) do call :freeletter %%i
 reg unload HKLM\SB_SYS >nul 2>&1
 goto :eof
@@ -246,8 +257,8 @@ goto :eof
 
 :askvols
 echo.
-echo Im Backup sind ausser Windows noch weitere Laufwerke.
-echo Sie werden als eigene Partitionen auf die Ziel-Festplatte gespielt.
+echo Besides Windows, the backup contains more drives.
+echo They are written to the target disk as separate partitions.
 for /l %%i in (1,1,%EXN%) do call :askvol %%i
 goto :eof
 
@@ -257,8 +268,11 @@ call set "LB=%%EX%1_LBL%%"
 call set "ND=%%EX%1_NEED%%"
 call set "SZ=%%EX%1_SIZE%%"
 set "A="
-set /p "A=  Laufwerk %L%: [%LB%, braucht ca. %ND% GB, war %SZ% GB] auch zurueckspielen? (j/n): "
-if /i not "%A%"=="j" goto :eof
+set /p "A=  Restore drive %L%: too? [%LB%, needs about %ND% GB, was %SZ% GB] (y/n): "
+if /i "%A%"=="y" goto :askvolyes
+if /i "%A%"=="j" goto :askvolyes
+goto :eof
+:askvolyes
 set "EX%1_SEL=1"
 set /a EXSEL+=1
 set /a EXTRANEED+=ND
@@ -275,7 +289,7 @@ call :pickletter %1
 goto :eof
 
 :pickletter
-rem Freien Buchstaben fuer die neue Partition suchen (nur waehrend des Restores)
+rem Find a free letter for the new partition (only during the restore)
 set "PL="
 for %%X in (R Q P O N M L K J I H G) do if not defined PL call :tryletter %%X
 set "EX%1_TL=%PL%"
@@ -285,7 +299,7 @@ goto :eof
 if defined USED_%1 goto :eof
 if /i "%1"=="%SRCDRV%" goto :eof
 if exist %1:\ goto :eof
-rem subst klappt nur, wenn der Buchstabe wirklich frei ist (erkennt auch verwaiste Eintraege)
+rem subst only works if the letter is really free (also detects stale entries)
 if defined HAVESUBST (
   subst %1: "%TEMP%" <nul >nul 2>&1 || goto :eof
   subst %1: /d <nul >nul 2>&1
@@ -295,7 +309,7 @@ set "USED_%1=1"
 goto :eof
 
 :partextras
-rem Windows-Partition verkleinern und dahinter die Zusatz-Partitionen anlegen
+rem Shrink the Windows partition and create the extra partitions behind it
 echo shrink desired=%EXTRAMB% minimum=%EXTRAMB%
 set "EXLEFT=%EXSEL%"
 for /l %%i in (1,1,%EXN%) do call :partone %%i
@@ -319,43 +333,43 @@ if not "%S1%"=="1" goto :eof
 call set "L=%%EX%1_L%%"
 call set "B=%%EX%1_BASE%%"
 call set "TL=%%EX%1_TL%%"
-if not defined TL (call :log "FEHLER: Kein freier Buchstabe fuer Laufwerk %L%: - uebersprungen." & set "EXFAIL=1" & goto :eof)
-if not exist %TL%:\ (call :log "FEHLER: Partition fuer Laufwerk %L%: fehlt - uebersprungen." & set "EXFAIL=1" & goto :eof)
-call :log "Spiele Laufwerk %L%: zurueck (Partition %TL%:) ..."
+if not defined TL (call :log "ERROR: No free letter for drive %L%: - skipped." & set "EXFAIL=1" & goto :eof)
+if not exist %TL%:\ (call :log "ERROR: Partition for drive %L%: is missing - skipped." & set "EXFAIL=1" & goto :eof)
+call :log "Restoring drive %L%: (partition %TL%:) ..."
 set "XF="
 set "XM="
 if exist "%SRC%\%B%.swm" (set "XF=%SRC%\%B%.swm" & set "XM=swm")
 if exist "%SRC%\%B%.wim" (set "XF=%SRC%\%B%.wim" & set "XM=wim")
 if exist "%SRC%\%B%.esd" (set "XF=%SRC%\%B%.esd" & set "XM=esd")
-if not defined XF (call :log "FEHLER: Image %B% fehlt im Backup." & set "EXFAIL=1" & goto :eof)
+if not defined XF (call :log "ERROR: Image %B% is missing in the backup." & set "EXFAIL=1" & goto :eof)
 if "%XM%"=="swm" (
   dism /Apply-Image /ImageFile:"%XF%" /SWMFile:"%SRC%\%B%*.swm" /Index:1 /ApplyDir:%TL%:\ /LogPath:"%SRC%\dism_restore_%L%.log"
 ) else (
   dism /Apply-Image /ImageFile:"%XF%" /Index:1 /ApplyDir:%TL%:\ /LogPath:"%SRC%\dism_restore_%L%.log"
 )
-if errorlevel 1 (call :log "WARNUNG: Laufwerk %L%: nicht vollstaendig zurueckgespielt - siehe dism_restore_%L%.log" & set "EXFAIL=1" & goto :eof)
-call :log "  Laufwerk %L%: fertig."
+if errorlevel 1 (call :log "WARNING: Drive %L%: was not restored completely - see dism_restore_%L%.log" & set "EXFAIL=1" & goto :eof)
+call :log "  Drive %L%: done."
 goto :eof
 
 :freeletter
 call set "S1=%%EX%1_SEL%%"
 if not "%S1%"=="1" goto :eof
 call set "L=%%EX%1_L%%"
-reg delete HKLM\SB_SYS\MountedDevices /v "\DosDevices\%L%:" /f >nul 2>&1 && call :log "  Buchstabe %L%: freigegeben (bekommt das zurueckgespielte Laufwerk)"
+reg delete HKLM\SB_SYS\MountedDevices /v "\DosDevices\%L%:" /f >nul 2>&1 && call :log "  Letter %L%: released (the restored drive gets it)"
 goto :eof
 
 :pickdrv
-rem Treiber-Ordner waehlen (sonst bekaeme der PC die Treiber aller frueheren Geraete)
+rem Choose the driver folder (otherwise the PC would get the drivers of all earlier devices)
 echo.
-echo Treiber-Ordner auf %SRCDRV%:\Treiber :
+echo Driver folders in %DRVROOT% :
 set "N=0"
-for /d %%F in ("%SRCDRV%:\Treiber\*") do call :adddrv "%%F"
-if "%N%"=="0" (set "DRVDIR=%SRCDRV%:\Treiber" & goto :eof)
-echo   0 = keinen Treiber einbauen
-if not "%N%"=="1" echo   A = alle
+for /d %%F in ("%DRVROOT%\*") do call :adddrv "%%F"
+if "%N%"=="0" (set "DRVDIR=%DRVROOT%" & goto :eof)
+echo   0 = add no drivers
+if not "%N%"=="1" echo   A = all
 set "DSEL="
-set /p "DSEL=Welche Treiber zu DIESEM Ziel-PC passen? Nummer: "
-if /i "%DSEL%"=="A" if not "%N%"=="1" (set "DRVDIR=%SRCDRV%:\Treiber" & goto :eof)
+set /p "DSEL=Which drivers match THIS target PC? Number: "
+if /i "%DSEL%"=="A" if not "%N%"=="1" (set "DRVDIR=%DRVROOT%" & goto :eof)
 if not defined DSEL goto :eof
 for /f "delims=0123456789" %%X in ("%DSEL%") do goto :eof
 if "%DSEL%"=="0" goto :eof
@@ -370,25 +384,25 @@ echo   %N% = %~nx1
 goto :eof
 
 :loaddrivers
-if not exist "%SRCDRV%:\Treiber\" (
-  echo Kein Ordner %SRCDRV%:\Treiber vorhanden. Treiber vorher mit dem Backup-Tool ^(Menue 4^) dort speichern.
+if not defined DRVROOT (
+  echo There is no folder %SRCDRV%:\Drivers. Save the drivers there first with the backup tool ^(option 6^).
   goto :pickdisk
 )
-echo Lade Treiber aus %SRCDRV%:\Treiber ... ^(kann ein paar Minuten dauern^)
-for /r "%SRCDRV%:\Treiber" %%I in (*.inf) do drvload "%%I" >nul 2>&1
-echo Fertig.
+echo Loading drivers from %DRVROOT% ... ^(can take a few minutes^)
+for /r "%DRVROOT%" %%I in (*.inf) do drvload "%%I" >nul 2>&1
+echo Done.
 goto :pickdisk
 
 :letterconflict
-echo FEHLER: Kein freier Laufwerksbuchstabe fuer das neue System gefunden.
-echo Loesung: Andere USB-Geraete abziehen und neu starten.
-goto :ende
+echo ERROR: No free drive letter found for the new system.
+echo Solution: unplug other USB devices and restart.
+goto :end
 
 :log
 echo %~1
 echo %date% %time%  %~1>> "%LOG%"
 goto :eof
 
-:ende
+:end
 echo.
 pause

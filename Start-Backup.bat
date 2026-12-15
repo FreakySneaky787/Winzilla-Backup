@@ -1,3 +1,3 @@
 @echo off
-rem Startet das Backup-Menue (fragt automatisch nach Admin-Rechten)
+rem Starts the backup menu (asks for administrator rights automatically)
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0SystemBackup.ps1"
