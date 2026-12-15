@@ -198,7 +198,7 @@ if defined DRVROOT call :pickdrv
 if defined DRVDIR (
   call :log "Adding drivers from %DRVDIR% ..."
   dism /Image:%WINL%:\ /Add-Driver /Driver:"%DRVDIR%" /Recurse /LogPath:"%SRC%\dism_drivers.log" >> "%LOG%" 2>&1
-  if errorlevel 1 call :log "WARNING: Not all drivers fit ^(see dism_drivers.log^) - the restore continues."
+  if errorlevel 1 call :log "WARNING: Not all drivers fit (see dism_drivers.log) - the restore continues."
 ) else (
   call :log "No extra drivers added."
 )

@@ -493,8 +493,9 @@ function Get-SkippedSize([string]$Letter, [bool]$System, [string[]]$CloudRoots) 
     $sum
 }
 
-function Find-BigFiles([string]$Root, [int64]$Min) {
+function Find-BigFiles([string]$Root, [int64]$Min, [string[]]$SkipDirs = @()) {
     # Finds files of at least $Min bytes. Does not follow links (junctions), skips locked folders.
+    # $SkipDirs: folders that are excluded anyway (cloud folders). Cloud-only placeholders are skipped too.
     $skip = @('pagefile.sys', 'hiberfil.sys', 'swapfile.sys')
     $stack = New-Object System.Collections.Stack
     $stack.Push([IO.DirectoryInfo]$Root)
@@ -504,8 +505,9 @@ function Find-BigFiles([string]$Root, [int64]$Min) {
             foreach ($e in $d.EnumerateFileSystemInfos()) {
                 if ($e -is [IO.DirectoryInfo]) {
                     if (-not ($e.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
-                        $e.Name -notin 'System Volume Information', 'SystemBackup_Shadow', 'SystemBackup_tmp') { $stack.Push($e) }
-                } elseif ($e.Length -ge $Min -and $e.Name -notin $skip) { $e }
+                        $e.Name -notin 'System Volume Information', 'SystemBackup_Shadow', 'SystemBackup_tmp' -and
+                        $SkipDirs -notcontains $e.FullName) { $stack.Push($e) }
+                } elseif ($e.Length -ge $Min -and $e.Name -notin $skip -and -not ([int64]$e.Attributes -band 0x441000)) { $e }
             }
         } catch { }
     }
@@ -519,7 +521,7 @@ function Select-BigFiles($Items) {
     Write-Host 'Searching for very big files (30 GB and more) - takes 1-3 minutes ...'
     $big = @()
     foreach ($it in $Items) {
-        foreach ($f in @(Find-BigFiles "$($it.Letter):\" 30GB)) { $big += [pscustomobject]@{ Item = $it; File = $f } }
+        foreach ($f in @(Find-BigFiles "$($it.Letter):\" 30GB $it.CloudFull)) { $big += [pscustomobject]@{ Item = $it; File = $f } }
     }
     if (-not $big) { Write-Host 'No files of 30 GB or more found.'; return }
     $big = @($big | Sort-Object { $_.File.Length } -Descending)
@@ -544,7 +546,7 @@ function Select-BigFiles($Items) {
     if ($in -match '^[Aa]$') { $sel = $big }
     else {
         foreach ($t in @($in -split '[\s,;]+' | Where-Object { $_ })) {
-            if ($t -match '^\d+$' -and [int]$t -ge 1 -and [int]$t -le $big.Count) {
+            if ($t -match '^\d{1,5}$' -and [int]$t -ge 1 -and [int]$t -le $big.Count) {
                 if ($sel -notcontains $big[[int]$t - 1]) { $sel += $big[[int]$t - 1] }
             } else { Write-Host "'$t' is not a valid number - ignored." -ForegroundColor Yellow }
         }
@@ -630,14 +632,16 @@ function Show-PreMoveCheck {
     # 2) Sign-in: password instead of PIN
     Write-Host ''
     $user = Get-DesktopUser
-    $msa = $false
-    try { $msa = ((Get-LocalUser -Name $user -ErrorAction Stop).PrincipalSource -eq 'MicrosoftAccount') } catch { }
+    $kind = 'other'
+    try { $kind = if ((Get-LocalUser -Name $user -ErrorAction Stop).PrincipalSource -eq 'MicrosoftAccount') { 'msa' } else { 'local' } } catch { }
     Write-Check warn 'PIN, fingerprint and face sign-in (Windows Hello) do NOT work on the new PC at first.'
-    if ($msa) {
+    if ($kind -eq 'msa') {
         Write-Check warn "User '$user' signs in with a Microsoft account: you need the PASSWORD of that account."
         Write-Check info 'Not sure you know it? Test it now at https://account.microsoft.com (sign out and in again).'
-    } else {
+    } elseif ($kind -eq 'local') {
         Write-Check warn "User '$user' is a local account: you need its Windows PASSWORD (if it has one)."
+    } else {
+        Write-Check warn "User '$user' is a company/domain account: you need its PASSWORD - and the new PC must reach the company network or Entra ID."
     }
     $plKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\PasswordLess\Device'
     $pl = (Get-ItemProperty -LiteralPath $plKey -ErrorAction SilentlyContinue).DevicePasswordLessBuildVersion
@@ -730,7 +734,7 @@ function Remove-ForeignApps {
     $in = (Read-Host 'Numbers to UNINSTALL (e.g. 1 3), A = all, Enter = none').Trim()
     if (-not $in) { return }
     $sel = if ($in -match '^[Aa]$') { $apps } else {
-        @($in -split '[\s,;]+' | Where-Object { $_ -match '^\d+$' -and [int]$_ -ge 1 -and [int]$_ -le $apps.Count } |
+        @($in -split '[\s,;]+' | Where-Object { $_ -match '^\d{1,5}$' -and [int]$_ -ge 1 -and [int]$_ -le $apps.Count } |
           Sort-Object -Unique | ForEach-Object { $apps[[int]$_ - 1] })
     }
     foreach ($a in $sel) {
@@ -933,6 +937,25 @@ function Start-SystemBackup {
         $it.Est  = [int64]($it.Data * $factor)
     }
 
+    # A hard abort (power off, window closed) can leave the previous backup in previous_backup:
+    # it is the complete one -> put it back, delete the unfinished files
+    $prevDir = "$outDir\previous_backup"
+    if (@(Get-ChildItem -LiteralPath $prevDir -File -ErrorAction SilentlyContinue).Count -gt 0) {
+        Get-ChildItem -LiteralPath $outDir -File -ErrorAction SilentlyContinue | Where-Object Name -match '^(image|data_)' | Remove-Item -Force
+        Get-ChildItem -LiteralPath $prevDir -File | Move-Item -Destination $outDir -Force
+        Remove-Item -LiteralPath $prevDir -Recurse -Force -ErrorAction SilentlyContinue
+        Write-Host 'The previous backup was restored after an aborted run.' -ForegroundColor Yellow
+    }
+    # An existing backup on the target is replaced: its space counts as free for the checks below
+    $old = @(Get-ChildItem -LiteralPath $outDir -File -ErrorAction SilentlyContinue | Where-Object Name -match '^(image|data_)')
+    $oldSize = [int64]0
+    if ($old) {
+        $oldSize = [int64](($old | Measure-Object Length -Sum).Sum)
+        Write-Host ''
+        if (-not (Confirm-Yes "There is already a backup on $drive ($(Format-GB $oldSize)). Replace it?")) { return }
+    }
+    $freeEff = [int64]$target.SizeRemaining + $oldSize
+
     $estimate = [int64](($items | Measure-Object Est -Sum).Sum)
     $maxWim   = [int64](($items | Measure-Object Est -Maximum).Maximum)
     $esdEst   = [int64]($estimate * 0.7)
@@ -941,7 +964,8 @@ function Start-SystemBackup {
     foreach ($it in $items) { Write-Host ("Used on {0}: {1}, of that backed up about {2}  -> image about {3}" -f $it.Letter, (Format-GB $it.Used), (Format-GB $it.Data), (Format-GB $it.Est)) }
     if ($fast) { Write-Host ("Total estimate (fast mode): about {0}" -f (Format-GB $estimate)) }
     else { Write-Host ("Total estimate: normal about {0}, maximum compression (ESD) about {1}" -f (Format-GB $estimate), (Format-GB $esdEst)) }
-    Write-Host "Free on $drive : $(Format-GB $target.SizeRemaining)"
+    if ($oldSize) { Write-Host "Free on $drive : $(Format-GB $target.SizeRemaining) + $(Format-GB $oldSize) of the old backup = $(Format-GB $freeEff)" }
+    else { Write-Host "Free on $drive : $(Format-GB $target.SizeRemaining)" }
 
     # Optional: also convert to ESD format (LZMS, about 25-35 % smaller).
     # Not possible on FAT32, because ESD files cannot be split into 4 GB parts.
@@ -957,12 +981,12 @@ function Start-SystemBackup {
     # Without staging, both versions are on the target for a short time with ESD.
     $needNoStage = if ($useEsd) { $final + $maxWim } else { $final }
     $stageDir = $outDir
-    if ($isFat32 -or $target.SizeRemaining -lt $needNoStage) {
+    if ($isFat32 -or $freeEff -lt $needNoStage) {
         Write-Host ''
         if ($isFat32) {
             Write-Host 'Target is FAT32: the image is created in a staging folder first and then split into 4 GB parts.' -ForegroundColor Yellow
         } else {
-            Write-Host ("Space on {0} is tight: about {1} is needed in between, {2} is free." -f $drive, (Format-GB $needNoStage), (Format-GB $target.SizeRemaining)) -ForegroundColor Yellow
+            Write-Host ("Space on {0} is tight: about {1} is needed in between, {2} is free." -f $drive, (Format-GB $needNoStage), (Format-GB $freeEff)) -ForegroundColor Yellow
             Write-Host 'With STAGING, the big image is created on another drive first.'
             Write-Host "Only the finished result goes to $drive (about $(Format-GB $final))."
         }
@@ -971,16 +995,21 @@ function Start-SystemBackup {
         elseif ($isFat32) { Write-Host 'On FAT32 it does not work without staging.' -ForegroundColor Red; return }
     }
     $needTarget = if ($stageDir -ne $outDir) { $final } else { $needNoStage }
-    if ($target.SizeRemaining -lt $needTarget) {
+    if ($freeEff -lt $needTarget) {
         Write-Host ''
-        Write-Host "ERROR: Only $(Format-GB $target.SizeRemaining) free on $drive, about $(Format-GB $needTarget) will probably be needed." -ForegroundColor Red
+        Write-Host "ERROR: Only $(Format-GB $freeEff) free on $drive, about $(Format-GB $needTarget) will probably be needed." -ForegroundColor Red
         Write-Host 'The backup would fail halfway. Solutions: a bigger target, fewer drives, or clean up first.' -ForegroundColor Red
         if (-not (Confirm-Yes 'Try anyway (the estimate may be too high)?')) { return }
     }
 
-    $old = @(Get-ChildItem -LiteralPath $outDir -File -ErrorAction SilentlyContinue | Where-Object Name -match '^(image|data_)')
-    if ($old) {
-        if (-not (Confirm-Yes "There is already a backup on $drive. Overwrite it?")) { return }
+    # Keep the old backup until the new one is finished - if there is enough space for both.
+    # Otherwise it must be deleted first: then a failed backup leaves NO backup.
+    $keepOld = $old -and ($target.SizeRemaining -ge $needTarget)
+    if ($old -and -not $keepOld) {
+        Write-Host ''
+        Write-Host "There is not enough space to keep the old backup during the new one." -ForegroundColor Yellow
+        Write-Host 'It is deleted first. If the new backup fails, there is NO backup left on the drive.' -ForegroundColor Yellow
+        if (-not (Confirm-Yes 'Delete the old backup and continue?')) { return }
     }
     $names = ($items | ForEach-Object { "$($_.Letter):" }) -join ', '
     Write-Host ''
@@ -990,7 +1019,14 @@ function Start-SystemBackup {
     if (-not (Confirm-Yes "Start the backup of $names to $outDir?")) { return }
 
     New-Item -ItemType Directory -Path $outDir -Force | Out-Null
-    $old | Remove-Item -Force -ErrorAction SilentlyContinue
+    if ($keepOld) {
+        # Same drive -> moving is instant. Deleted after success, moved back after a failure.
+        Remove-Item -LiteralPath $prevDir -Recurse -Force -ErrorAction SilentlyContinue
+        New-Item -ItemType Directory -Path $prevDir -Force | Out-Null
+        $old | Move-Item -Destination $prevDir -Force
+    } else {
+        $old | Remove-Item -Force -ErrorAction SilentlyContinue
+    }
     $script:LogFile = "$outDir\backup_$stamp.log"
     $dismLog = "$outDir\dism_backup_$stamp.log"
     $staged  = ($stageDir -ne $outDir)
@@ -1006,7 +1042,7 @@ function Start-SystemBackup {
     Set-UsbSuspend $true
     try {
         if ($staged -and (Test-Path -LiteralPath $stageDir)) { Remove-Item -LiteralPath $stageDir -Recurse -Force }
-        $info = "PC=$($env:COMPUTERNAME)`r`nDATE=$stamp`r`n"
+        $info = "PC=$($env:COMPUTERNAME)`r`nDATE=$stamp`r`nSYS=$main`r`n"
         foreach ($it in $items) {
             $expanded = Backup-OneVolume -Letter $it.Letter -Base $it.Base -OutDir $outDir -StageDir $stageDir -TargetLetter $T `
                             -UseEsd $useEsd -Fat32 $isFat32 -IsSystem $it.IsSystem -DismLog $dismLog -Stamp $stamp `
@@ -1045,6 +1081,16 @@ function Start-SystemBackup {
             Get-ChildItem -LiteralPath $outDir -File -ErrorAction SilentlyContinue | Where-Object Name -match '^(image|data_)' |
                 Remove-Item -Force -ErrorAction SilentlyContinue
         }
+        if ($keepOld -and (Test-Path -LiteralPath $prevDir)) {
+            if ($ok) {
+                Remove-Item -LiteralPath $prevDir -Recurse -Force -ErrorAction SilentlyContinue
+                Write-Log 'Old backup deleted (the new one is complete).'
+            } else {
+                Get-ChildItem -LiteralPath $prevDir -File | Move-Item -Destination $outDir -Force -ErrorAction SilentlyContinue
+                Remove-Item -LiteralPath $prevDir -Recurse -Force -ErrorAction SilentlyContinue
+                Write-Log 'The previous backup was kept - it is still usable.' Yellow
+            }
+        }
     }
 
     $dur = (Get-Date) - $start
@@ -1079,8 +1125,35 @@ function Test-Backup {
         Write-Host "Checking $(Split-Path $f -Leaf) ..." -ForegroundColor Cyan
         & dism.exe /Get-WimInfo /WimFile:"$f" /Index:1
         if ($LASTEXITCODE -ne 0) { Write-Host "$(Split-Path $f -Leaf) is DAMAGED or incomplete!" -ForegroundColor Red; $allOk = $false }
+        if ($f -like '*.swm' -and -not (Test-SwmParts $dir $b)) { $allOk = $false }
     }
-    if ($allOk) { Write-Host 'All images are readable and OK.' -ForegroundColor Green }
+    if ($allOk) {
+        Write-Host 'All images are readable and complete.' -ForegroundColor Green
+        Write-Host '(This checks the structure and all parts, not every single file inside.)' -ForegroundColor DarkGray
+    }
+}
+
+function Test-SwmParts([string]$Dir, [string]$Base) {
+    # Split images: are ALL parts there and do they belong together?
+    # WIM header: bytes 24-39 = image GUID, 40-41 = part number, 42-43 = total parts
+    $read = {
+        param($Path)
+        $fs = [IO.File]::OpenRead($Path)
+        try { $h = New-Object byte[] 44; if ($fs.Read($h, 0, 44) -ne 44) { return $null } } finally { $fs.Dispose() }
+        [pscustomobject]@{ Guid = [BitConverter]::ToString($h, 24, 16); Part = [BitConverter]::ToUInt16($h, 40); Total = [BitConverter]::ToUInt16($h, 42) }
+    }
+    $first = & $read "$Dir\$Base.swm"
+    if (-not $first -or $first.Total -lt 1) { Write-Host "$Base.swm: header cannot be read!" -ForegroundColor Red; return $false }
+    $ok = $true
+    for ($i = 1; $i -le $first.Total; $i++) {
+        $name = if ($i -eq 1) { "$Base.swm" } else { "$Base$i.swm" }
+        $path = "$Dir\$name"
+        if (-not (Test-Path -LiteralPath $path)) { Write-Host "MISSING: part $i of $($first.Total) ($name)" -ForegroundColor Red; $ok = $false; continue }
+        $h = & $read $path
+        if (-not $h -or $h.Guid -ne $first.Guid -or $h.Part -ne $i) { Write-Host "DAMAGED or wrong part: $name" -ForegroundColor Red; $ok = $false }
+    }
+    if ($ok) { Write-Host "All $($first.Total) parts of $Base are there." -ForegroundColor Green }
+    return $ok
 }
 
 # ============================================================
@@ -1479,7 +1552,7 @@ function Repair-Drivers([switch]$Quiet) {
             Write-Host '  0 = none (skip)'
             $sel = (Read-Host 'Which folder to install').Trim()
             if ($sel -match '^[Aa]$' -and $subs.Count -gt 1) { $paths = @($dir) }
-            elseif ($sel -match '^\d+$' -and [int]$sel -ge 1 -and [int]$sel -le $subs.Count) { $paths = @($subs[[int]$sel - 1].FullName) }
+            elseif ($sel -match '^\d{1,5}$' -and [int]$sel -ge 1 -and [int]$sel -le $subs.Count) { $paths = @($subs[[int]$sel - 1].FullName) }
         } elseif (Confirm-Yes "Install drivers from $dir?") { $paths = @($dir) }
         foreach ($pth in $paths) {
             Write-Host "Installing $pth (can take a few minutes) ..."
@@ -1515,7 +1588,8 @@ function Show-BackupStatus {
         $kv = @{}
         foreach ($l in Get-Content -LiteralPath $info -ErrorAction SilentlyContinue) { if ($l -match '^(\w+)=(.*)$') { $kv[$Matches[1]] = $Matches[2] } }
         $extra = @(Get-Content -LiteralPath $info | Where-Object { $_ -like 'VOL=*' } | ForEach-Object { ($_ -split '[=;]')[1] + ':' })
-        $drives = (@('C:') + $extra) -join ' '
+        $sys = if ($kv['SYS']) { $kv['SYS'] } else { 'C' }   # SYS is missing in older backups
+        $drives = (@("${sys}:") + $extra) -join ' '
         $date = if ($kv['DATE']) { $kv['DATE'] } else { $kv['DATUM'] }   # DATUM = backups of the old German version
         $date = $date -replace '^(\d{4})-(\d\d)-(\d\d)_(\d\d)(\d\d)$', '$1-$2-$3 $4:$5'
         Write-Host ("  Backup found on {0}: from {1}, PC {2}, drives {3}" -f $v.DriveLetter, $date, $kv['PC'], $drives) -ForegroundColor Green

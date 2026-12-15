@@ -25,6 +25,7 @@ rem DATUM = backups made with the old German version
 if defined SRCROOT if exist "%SRCROOT%\SystemBackup\info.txt" (
   for /f "usebackq tokens=1,* delims==" %%A in ("%SRCROOT%\SystemBackup\info.txt") do (
     if /i "%%A"=="PC" set "BPC=%%B"
+    if /i "%%A"=="SYS" set "BLW=%%B:"
     if /i "%%A"=="DATE" set "BDATE=%%B"
     if /i "%%A"=="DATUM" set "BDATE=%%B"
     if /i "%%A"=="VOL" call :addlw "%%B"
