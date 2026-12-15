@@ -929,7 +929,7 @@ function Start-SystemBackup {
     foreach ($it in $items) {
         $skip = [int64]0
         try { $skip = [int64](Get-SkippedSize $it.Letter $it.IsSystem $it.CloudFull) } catch { }
-        $it.Data = [int64][math]::Max(0, $it.Used - $skip)
+        $it.Data = [math]::Max([int64]0, [int64]($it.Used - $skip))
         $it.Est  = [int64]($it.Data * $factor)
     }
 
