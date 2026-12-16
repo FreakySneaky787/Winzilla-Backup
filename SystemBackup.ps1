@@ -1,5 +1,5 @@
 # ============================================================
-#  SystemBackup.ps1  -  Move Windows from an old PC to a new one (Acronis-light)
+#  Winzilla Backup (SystemBackup.ps1)  -  Move Windows from an old PC to a new one (Acronis-light)
 #  Saves drive C: (and optionally more drives) as a compressed image on a USB stick / external disk.
 #  Restore: boot from the boot stick (see README.md / Restore.cmd)
 # ============================================================
@@ -20,7 +20,7 @@ if (-not $isAdmin) {
     exit
 }
 
-$Host.UI.RawUI.WindowTitle = 'System Backup (Administrator)'
+$Host.UI.RawUI.WindowTitle = 'Winzilla Backup (Administrator)'
 $script:LogFile = $null
 
 # ---- Turn off the console's QuickEdit mode ----
@@ -97,7 +97,7 @@ function Invoke-DismWithStatus {
         $size = 0
         try { $size = ([IO.FileInfo]$WatchFile).Length } catch { }
         $status = '{0} min, image so far {1}' -f $min, (Format-GB $size)
-        $Host.UI.RawUI.WindowTitle = "System Backup running ... $status"
+        $Host.UI.RawUI.WindowTitle = "Winzilla Backup running ... $status"
         if ($WatchDrive -and -not (Test-Path -LiteralPath "$WatchDrive\")) {
             Write-Host "`nWARNING: Target drive $WatchDrive is no longer reachable!" -ForegroundColor Red
         }
@@ -110,7 +110,7 @@ function Invoke-DismWithStatus {
         }
     }
     } finally { Set-KeepAwake $false }
-    $Host.UI.RawUI.WindowTitle = 'System Backup (Administrator)'
+    $Host.UI.RawUI.WindowTitle = 'Winzilla Backup (Administrator)'
     return $p.ExitCode
 }
 
@@ -1603,7 +1603,7 @@ Set-UsbSuspend $false
 while ($true) {
     Write-Host ''
     Write-Host '==============================================' -ForegroundColor Cyan
-    Write-Host '   SYSTEM BACKUP  -  move your PC to a new one ' -ForegroundColor Cyan
+    Write-Host '   WINZILLA BACKUP  -  move your PC to a new one' -ForegroundColor Cyan
     Write-Host '==============================================' -ForegroundColor Cyan
     try { Show-BackupStatus } catch { }
     Write-Host ''

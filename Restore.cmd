@@ -8,12 +8,12 @@ rem  Note: the Windows recovery environment has no findstr/choice/
 rem        powershell - so only simple cmd commands are used.
 rem ============================================================
 setlocal EnableExtensions
-title System Restore
+title Winzilla Backup - Restore
 cls
 call :now
 set "T0=%NOWS%"
 echo =====================================
-echo        SYSTEM RESTORE
+echo     WINZILLA BACKUP - RESTORE
 echo =====================================
 echo.
 

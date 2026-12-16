@@ -4,12 +4,12 @@ rem  RestoreMenu.cmd - starts automatically when booting from the boot stick
 rem  (lives in boot.wim under X:\Windows\System32, started via winpeshl.ini)
 rem ============================================================
 setlocal EnableExtensions
-title System Restore Menu
+title Winzilla Backup - Restore Menu
 
 :menu
 cls
 echo ==============================================
-echo    SYSTEM RESTORE  -  started from the boot stick
+echo    WINZILLA BACKUP  -  started from the boot stick
 echo ==============================================
 echo.
 set "SRCROOT="

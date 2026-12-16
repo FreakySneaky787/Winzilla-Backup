@@ -1,4 +1,4 @@
-﻿# System Backup – move Windows from an old PC to a new one
+﻿# Winzilla Backup – move Windows from an old PC to a new one
 
 Copies the complete Windows drive **C:** with all programs, users and settings into a compressed image on a USB stick or external disk, and writes it back onto a new PC. Other drives (D:, E: …) can be included. Only built-in Windows tools are used (VSS, DISM, diskpart, bcdboot) – no extra software.
 
