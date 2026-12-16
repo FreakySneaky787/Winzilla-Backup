@@ -55,11 +55,11 @@ If Windows still runs on the new PC: start the tool there and choose **6**. Its 
 3. The **restore menu appears by itself**. Choose **1**.
    (2 = normal Windows recovery, 3 = command prompt.)
    If the backup contains other drives, the tool asks for each whether to restore it. They become **separate partitions on the same target disk**: as big as the original if the disk is big enough, otherwise only as big as needed.
-4. Choose the target disk by its number. The tool **prevents** choosing the stick with the backup or a disk that is too small.
-   If the disk is not in the list (e.g. Intel RST/VMD), type **D** to load the drivers from `\Drivers`.
-5. Type `YES` and wait (about 30–75 minutes).
-6. The tool enables Windows' own disk drivers (AHCI, NVMe, Intel RST) automatically. If there are drivers in `\Drivers`, it asks **which folder** belongs to this PC (`0` = none), so the drivers of other devices do not end up on every PC.
-7. When "Done" appears, unplug the stick and press a key. The PC restarts. On the first start on new hardware Windows sets up drivers and may restart 1–2 times – that is normal.
+4. If there are drivers in `\Drivers` on the stick, the tool asks **which folder** belongs to this PC (`0` = none), so the drivers of other devices do not end up on every PC. The chosen drivers are **loaded right away** – before the disk is chosen – so disks behind Intel RST/VMD show up. Later they are also added to the restored Windows, without asking again.
+5. Choose the target disk by its number. The tool **prevents** choosing the stick with the backup or a disk that is too small.
+   If the disk is still not in the list, type **D** to choose and load drivers again.
+6. Type `YES` and wait (about 30–75 minutes). The tool also enables Windows' own disk drivers (AHCI, NVMe, Intel RST) automatically.
+7. At the end a **summary** appears (backup, target disk, extra drives, drivers, duration – also in `restore.log`). Unplug the stick and press a key. The PC restarts. On the first start on new hardware Windows sets up drivers and may restart 1–2 times – that is normal.
 
 Without the boot stick: boot from a Windows installation stick, press **Shift + F10** in setup and type `E:\Restore.cmd` (replace E: with the BACKUP drive).
 

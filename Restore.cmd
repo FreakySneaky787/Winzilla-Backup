@@ -10,6 +10,8 @@ rem ============================================================
 setlocal EnableExtensions
 title System Restore
 cls
+call :now
+set "T0=%NOWS%"
 echo =====================================
 echo        SYSTEM RESTORE
 echo =====================================
@@ -53,7 +55,14 @@ if not defined WINL goto :letterconflict
 
 rem Space needed (written into info.txt by the backup script)
 set "NEEDGB="
-if exist "%SRC%\info.txt" for /f "usebackq tokens=1,2 delims==" %%A in ("%SRC%\info.txt") do if /i "%%A"=="NEEDGB" set "NEEDGB=%%B"
+set "BPC=?"
+set "BDATE=?"
+if exist "%SRC%\info.txt" for /f "usebackq tokens=1,2 delims==" %%A in ("%SRC%\info.txt") do (
+  if /i "%%A"=="NEEDGB" set "NEEDGB=%%B"
+  if /i "%%A"=="PC" set "BPC=%%B"
+  if /i "%%A"=="DATE" set "BDATE=%%B"
+  if /i "%%A"=="DATUM" set "BDATE=%%B"
+)
 
 rem More backed-up drives (lines VOL=letter;label;GB needed;original GB;file)
 set "EXN=0"
@@ -61,6 +70,7 @@ set "EXSEL=0"
 set "EXTRANEED=0"
 set "EXTRASIZE=0"
 set "EXFAIL="
+set "EXOK=0"
 if exist "%SRC%\info.txt" for /f "usebackq tokens=1,* delims==" %%A in ("%SRC%\info.txt") do if /i "%%A"=="VOL" call :addvol "%%B"
 if not "%EXN%"=="0" call :askvols
 set "TOTALNEED="
@@ -89,7 +99,15 @@ if /i "%GOON%"=="j" goto :uefiok
 goto :end
 :uefiok
 
-rem ---- 3) Choose the target disk ----
+rem ---- 3) Drivers for THIS PC (before choosing the disk) ----
+rem Loaded right away, so disks behind e.g. Intel RST/VMD show up in the list.
+rem The same folder is added to the restored Windows later.
+set "DRVDIR="
+set "DRVRES=none added"
+if defined DRVROOT call :pickdrv
+if defined DRVDIR call :loadpe
+
+rem ---- 4) Choose the target disk ----
 :pickdisk
 echo.
 echo Disks:
@@ -156,7 +174,7 @@ set "OK="
 set /p "OK=Type YES to continue: "
 if /i not "%OK%"=="YES" (echo Cancelled. & goto :end)
 
-rem ---- 4) Partition (GPT/UEFI) ----
+rem ---- 5) Partition (GPT/UEFI) ----
 call :log "Partitioning disk %DISK% (%DSIZE% %DUNIT%), extra drives: %EXSEL% ..."
 (
   echo select disk %DISK%
@@ -176,7 +194,7 @@ diskpart /s "%TEMP%\dp_part.txt" >> "%LOG%" 2>&1
 if errorlevel 1 (call :log "ERROR while partitioning." & goto :end)
 if not exist %WINL%:\ (call :log "ERROR: Drive %WINL%: was not created." & goto :end)
 
-rem ---- 5) Restore the image ----
+rem ---- 6) Restore the image ----
 call :log "Restoring Windows to %WINL%:\ (takes a while) ..."
 if "%MODE%"=="esd" (
   dism /Apply-Image /ImageFile:"%SRC%\image.esd" /Index:1 /ApplyDir:%WINL%:\ /LogPath:"%SRC%\dism_restore.log"
@@ -187,29 +205,31 @@ if "%MODE%"=="esd" (
 )
 if errorlevel 1 (call :log "ERROR: DISM apply failed. See %SRC%\dism_restore.log" & goto :end)
 
-rem ---- 5b) Restore the extra drives ----
+rem ---- 6b) Restore the extra drives ----
 if not "%EXSEL%"=="0" for /l %%i in (1,1,%EXN%) do call :applyvol %%i
 
-rem ---- 6) Compatibility with other hardware ----
+rem ---- 7) Compatibility with other hardware ----
 call :log "Compatibility: enabling disk drivers at startup ..."
 call :bootfix "%WINL%:\Windows\System32\config\SYSTEM"
-set "DRVDIR="
-if defined DRVROOT call :pickdrv
 if defined DRVDIR (
   call :log "Adding drivers from %DRVDIR% ..."
+  set "DRVRES=added from %DRVDIR%"
   dism /Image:%WINL%:\ /Add-Driver /Driver:"%DRVDIR%" /Recurse /LogPath:"%SRC%\dism_drivers.log" >> "%LOG%" 2>&1
-  if errorlevel 1 call :log "WARNING: Not all drivers fit (see dism_drivers.log) - the restore continues."
+  if errorlevel 1 (
+    set "DRVRES=added from %DRVDIR%, some did not fit (dism_drivers.log)"
+    call :log "WARNING: Not all drivers fit (see dism_drivers.log) - the restore continues."
+  )
 ) else (
   call :log "No extra drivers added."
 )
 
-rem ---- 7) Make it bootable ----
+rem ---- 8) Make it bootable ----
 call :log "Creating boot entries ..."
 bcdboot %WINL%:\Windows /s %ESPL%: /f UEFI >> "%LOG%" 2>&1
 if errorlevel 1 (call :log "ERROR: bcdboot failed." & goto :end)
 
 call :log "=== RESTORE FINISHED ==="
-if defined EXFAIL echo WARNING: At least one extra drive was not restored completely - see restore.log.
+call :summary
 echo.
 echo Done! After Windows has started on this PC:
 echo   connect the stick, run Start-Backup.bat from \Backup-Script
@@ -349,6 +369,7 @@ if "%XM%"=="swm" (
 )
 if errorlevel 1 (call :log "WARNING: Drive %L%: was not restored completely - see dism_restore_%L%.log" & set "EXFAIL=1" & goto :eof)
 call :log "  Drive %L%: done."
+set /a EXOK+=1
 goto :eof
 
 :freeletter
@@ -360,11 +381,14 @@ goto :eof
 
 :pickdrv
 rem Choose the driver folder (otherwise the PC would get the drivers of all earlier devices)
+set "DRVDIR="
 echo.
+echo Drivers found on the stick. Choose the ones for THIS PC - they are loaded now
+echo (so the disk shows up) and added to the restored Windows.
 echo Driver folders in %DRVROOT% :
 set "N=0"
 for /d %%F in ("%DRVROOT%\*") do call :adddrv "%%F"
-if "%N%"=="0" (set "DRVDIR=%DRVROOT%" & goto :eof)
+if "%N%"=="0" goto :pickdrvone
 echo   0 = add no drivers
 if not "%N%"=="1" echo   A = all
 set "DSEL="
@@ -375,6 +399,21 @@ for /f "delims=0123456789" %%X in ("%DSEL%") do goto :eof
 if "%DSEL%"=="0" goto :eof
 if %DSEL% GTR %N% goto :eof
 call set "DRVDIR=%%DRV%DSEL%%%"
+goto :eof
+
+:pickdrvone
+set "A="
+set /p "A=Use the drivers in %DRVROOT% for THIS PC? (y/n): "
+if /i "%A%"=="y" set "DRVDIR=%DRVROOT%"
+if /i "%A%"=="j" set "DRVDIR=%DRVROOT%"
+goto :eof
+
+:loadpe
+rem Loads the chosen drivers into the running restore environment (not yet into Windows)
+call :log "Loading drivers from %DRVDIR% ... (can take a few minutes)"
+set "NL=0"
+for /r "%DRVDIR%" %%I in (*.inf) do (drvload "%%I" >nul 2>&1 && set /a NL+=1)
+call :log "  %NL% driver(s) loaded."
 goto :eof
 
 :adddrv
@@ -388,10 +427,37 @@ if not defined DRVROOT (
   echo There is no folder %SRCDRV%:\Drivers. Save the drivers there first with the backup tool ^(option 6^).
   goto :pickdisk
 )
-echo Loading drivers from %DRVROOT% ... ^(can take a few minutes^)
-for /r "%DRVROOT%" %%I in (*.inf) do drvload "%%I" >nul 2>&1
-echo Done.
+call :pickdrv
+if defined DRVDIR call :loadpe
 goto :pickdisk
+
+:now
+rem Current time in seconds since midnight -> NOWS
+set "TT=%time: =0%"
+set /a NOWS=(1%TT:~0,2%-100)*3600+(1%TT:~3,2%-100)*60+(1%TT:~6,2%-100)
+goto :eof
+
+:summary
+call :now
+set /a DUR=NOWS-T0
+if %DUR% LSS 0 set /a DUR+=86400
+set /a DURH=DUR/3600
+set /a DURM=DUR%%3600/60
+set "DURM=0%DURM%"
+set "DURM=%DURM:~-2%"
+if not "%BDATE%"=="?" set "BDATE=%BDATE:~0,10% %BDATE:~11,2%:%BDATE:~13,2%"
+set "EXTXT=none"
+if not "%EXSEL%"=="0" set "EXTXT=%EXOK% of %EXSEL% restored"
+call :log "-------------------- SUMMARY --------------------"
+call :log "  Backup:       PC %BPC%, from %BDATE% (%MODE%)"
+call :log "  Target disk:  %DISK% (%DSIZE% %DUNIT%)"
+call :log "  Windows:      restored, boot entries created"
+call :log "  Extra drives: %EXTXT%"
+call :log "  Drivers:      %DRVRES%"
+call :log "  Duration:     %DURH%:%DURM% h"
+call :log "-------------------------------------------------"
+if defined EXFAIL echo WARNING: At least one extra drive was not restored completely - see restore.log.
+goto :eof
 
 :letterconflict
 echo ERROR: No free drive letter found for the new system.
