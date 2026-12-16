@@ -10,26 +10,40 @@ rem ============================================================
 setlocal EnableExtensions
 title Winzilla Backup - Restore
 cls
-call :now
-set "T0=%NOWS%"
 echo =====================================
 echo     WINZILLA BACKUP - RESTORE
 echo =====================================
 echo.
 
 rem ---- 1) Find the backup ----
+:findsrc
 set "SRC="
 set "MODE="
 for %%D in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do (
   if not defined SRC if exist "%%D:\SystemBackup\image.esd" (set "SRC=%%D:\SystemBackup" & set "SRCDRV=%%D" & set "MODE=esd")
   if not defined SRC if exist "%%D:\SystemBackup\image.wim" (set "SRC=%%D:\SystemBackup" & set "SRCDRV=%%D" & set "MODE=wim")
   if not defined SRC if exist "%%D:\SystemBackup\image.swm" (set "SRC=%%D:\SystemBackup" & set "SRCDRV=%%D" & set "MODE=swm")
+  if not defined SRC if exist "%%D:\SystemBackup\previous_backup\image.*" (set "SRC=%%D:\SystemBackup" & set "SRCDRV=%%D")
 )
 if not defined SRC (
   echo ERROR: No backup found ^(\SystemBackup\image.esd, image.wim or image.swm^).
   echo Is the USB stick / external disk connected?
   goto :end
 )
+rem An aborted backup run leaves the complete previous backup in previous_backup
+if not exist "%SRC%\previous_backup\image.*" goto :srcok
+echo The last backup run on %SRCDRV%: was ABORTED - its image is incomplete.
+echo The complete previous backup is still there (previous_backup).
+set "PB="
+set /p "PB=Put the previous backup back and use it? (y/n): "
+if /i "%PB%"=="j" set "PB=y"
+if /i not "%PB%"=="y" goto :end
+del /q "%SRC%\image*.*" "%SRC%\data_*.*" >nul 2>&1
+move /y "%SRC%\previous_backup\*.*" "%SRC%\" >nul
+rd /s /q "%SRC%\previous_backup" >nul 2>&1
+echo Previous backup restored.
+goto :findsrc
+:srcok
 set "LOG=%SRC%\restore.log"
 call :log "Backup found: %SRC% (type %MODE%)"
 
@@ -117,12 +131,14 @@ echo.
 if defined SRCDISK echo Disk %SRCDISK% is the stick / disk with the backup - do NOT choose it!
 if defined TOTALNEED echo The target needs at least %TOTALNEED% GB.
 echo Target disk not in the list? Then type  D  (loads drivers from the driver folder).
+echo To cancel, type  X .
 set "DISK="
 set /p "DISK=Number of the TARGET disk: "
 if /i "%DISK%"=="D" goto :loaddrivers
+if /i "%DISK%"=="X" (echo Cancelled. & goto :end)
 rem Digits only (without findstr - it is missing in the Windows recovery environment)
-if not defined DISK (echo Invalid input. & goto :end)
-for /f "delims=0123456789" %%X in ("%DISK%") do (echo Invalid input. & goto :end)
+if not defined DISK (echo Invalid input - please type the disk number. & goto :pickdisk)
+for /f "delims=0123456789" %%X in ("%DISK%") do (echo Invalid input - please type the disk number. & goto :pickdisk)
 rem Remove leading zeros ("01" -> "1"), otherwise the backup disk lock could be bypassed
 :stripzero
 if not "%DISK%"=="0" if "%DISK:~0,1%"=="0" (set "DISK=%DISK:~1%" & goto :stripzero)
@@ -173,6 +189,9 @@ echo !!! ALL DATA ON DISK %DISK% (%DSIZE% %DUNIT%) WILL BE ERASED !!!
 set "OK="
 set /p "OK=Type YES to continue: "
 if /i not "%OK%"=="YES" (echo Cancelled. & goto :end)
+rem The duration in the summary starts here (without the time for the questions)
+call :now
+set "T0=%NOWS%"
 
 rem ---- 5) Partition (GPT/UEFI) ----
 call :log "Partitioning disk %DISK% (%DSIZE% %DUNIT%), extra drives: %EXSEL% ..."

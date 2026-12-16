@@ -827,9 +827,8 @@ function Start-AfterMove {
     Write-Host '[3/7] Drivers' -ForegroundColor Cyan
     $missing = Show-DriverProblems
     if ($missing -gt 0 -or (Confirm-Yes 'Look for driver updates anyway?' -Quiet)) {
-        if ($missing -eq 0 -or (Confirm-Yes 'Install missing drivers now (Windows Update / driver folder)?' -Quiet)) {
-            if (Repair-Drivers -Quiet) { $reboot = $true }
-        }
+        # Repair-Drivers asks itself for Windows Update and the driver folder
+        if (Repair-Drivers -Quiet) { $reboot = $true }
     }
 
     # 4) Programs of the old hardware
@@ -1522,12 +1521,15 @@ function Install-WUDrivers {
 }
 
 function Repair-Drivers([switch]$Quiet) {
-    # Returns $true if a restart is needed. -Quiet: no own restart hint (the caller handles it)
-    Write-Host ''
-    Write-Host 'Checks which devices have no proper driver (e.g. graphics -> brightness, audio)'
-    Write-Host "and installs missing drivers via Windows Update and/or from a \$DriverFolderName folder."
-    Write-Host ''
-    [void](Show-DriverProblems)
+    # Returns $true if a restart is needed.
+    # -Quiet: called from 'Finish the move' - it already listed the devices and handles the restart
+    if (-not $Quiet) {
+        Write-Host ''
+        Write-Host 'Checks which devices have no proper driver (e.g. graphics -> brightness, audio)'
+        Write-Host "and installs missing drivers via Windows Update and/or from a \$DriverFolderName folder."
+        Write-Host ''
+        [void](Show-DriverProblems)
+    }
     $reboot = $false
 
     # 1) Windows Update
