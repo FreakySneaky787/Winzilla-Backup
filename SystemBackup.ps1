@@ -40,6 +40,7 @@ try {
         [void][SBConsole]::SetConsoleMode($hIn, [uint32](($mode -bor 0x80) -band 0xFFBF))
     }
 } catch { }
+$script:Version = '0.9.0'
 $BackupFolderName = 'SystemBackup'
 $DriverFolderName = 'Drivers'
 $Fat32Limit = 4000   # MB per part file on FAT32
@@ -1032,7 +1033,7 @@ function Start-SystemBackup {
     $ok      = $false
     $start   = Get-Date
 
-    Write-Log "=== Backup started: $($env:COMPUTERNAME) / $names -> $outDir ===" Cyan
+    Write-Log "=== Backup started (Winzilla Backup $script:Version): $($env:COMPUTERNAME) / $names -> $outDir ===" Cyan
     if ($staged) { Write-Log "Staging: $stageDir" }
     Write-Log "Mode: $(if ($fast) { 'Fast (/Compress:fast)' } else { 'Normal (/Compress:max)' })$(if ($useEsd) { ' + maximum compression (ESD)' })"
     foreach ($it in $items) { foreach ($x in $it.ExclFull) { Write-Log "NOT in the backup (excluded by the user): $x" Yellow } }
@@ -1605,7 +1606,7 @@ Set-UsbSuspend $false
 while ($true) {
     Write-Host ''
     Write-Host '==============================================' -ForegroundColor Cyan
-    Write-Host '   WINZILLA BACKUP  -  move your PC to a new one' -ForegroundColor Cyan
+    Write-Host "   WINZILLA BACKUP $script:Version  -  move your PC to a new one" -ForegroundColor Cyan
     Write-Host '==============================================' -ForegroundColor Cyan
     try { Show-BackupStatus } catch { }
     Write-Host ''

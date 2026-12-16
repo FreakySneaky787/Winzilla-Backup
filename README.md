@@ -1,6 +1,13 @@
 ﻿# Winzilla Backup – move Windows from an old PC to a new one
 
+**Version 0.9.0 (pre-release)** · Windows 10 / 11 · free and open source ([MIT](LICENSE))
+
 Copies the complete Windows drive **C:** with all programs, users and settings into a compressed image on a USB stick or external disk, and writes it back onto a new PC. Other drives (D:, E: …) can be included. Only built-in Windows tools are used (VSS, DISM, diskpart, bcdboot) – no extra software.
+
+## Download and start
+1. Download **`Winzilla-Backup-0.9.0.zip`** from the [latest release](https://github.com/FreakySneaky787/Winzilla-Backup/releases).
+2. Right-click the ZIP → **Properties** → tick **Unblock** → OK (otherwise Windows blocks the scripts), then extract it.
+3. Double-click **`Start-Backup.bat`** and confirm the administrator prompt.
 
 ## What you need
 - **A USB stick or external disk** that holds about **50 % of the used space on C:** plus 2 GB. The tool calculates the exact size before the backup and makes the stick bootable itself – no Media Creation Tool needed.
@@ -88,3 +95,10 @@ If a driver is still missing: download it from the manufacturer's support page (
 ## Troubleshooting
 - Backup: `\SystemBackup\backup_<date>.log` and `dism_backup_<date>.log`
 - Restore: `\SystemBackup\restore.log`, `dism_restore.log`, `dism_restore_D.log` (extra drives) and `dism_drivers.log`
+- Found a bug? Open an [issue](https://github.com/FreakySneaky787/Winzilla-Backup/issues) and attach the log files.
+
+## Disclaimer
+Winzilla Backup erases disks (the boot stick when it is created, the target disk during the restore). Read the warnings, check the disk numbers, and keep the old PC unchanged until the new one runs properly. Use at your own risk – see the [license](LICENSE).
+
+## Changes
+See [CHANGELOG.md](CHANGELOG.md).
