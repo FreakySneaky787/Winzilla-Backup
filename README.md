@@ -1,11 +1,11 @@
 ﻿# Winzilla Backup – move Windows from an old PC to a new one
 
-**Version 0.9.0 (pre-release)** · Windows 10 / 11 · free and open source ([MIT](LICENSE))
+**Version 0.9.1 (pre-release)** · Windows 10 / 11 · free and open source ([MIT](LICENSE))
 
 Copies the complete Windows drive **C:** with all programs, users and settings into a compressed image on a USB stick or external disk, and writes it back onto a new PC. Other drives (D:, E: …) can be included. Only built-in Windows tools are used (VSS, DISM, diskpart, bcdboot) – no extra software.
 
 ## Download and start
-1. Download **`Winzilla-Backup-0.9.0.zip`** from the [latest release](https://github.com/FreakySneaky787/Winzilla-Backup/releases).
+1. Download **`Winzilla-Backup-0.9.1.zip`** from the [latest release](https://github.com/FreakySneaky787/Winzilla-Backup/releases).
 2. Right-click the ZIP → **Properties** → tick **Unblock** → OK (otherwise Windows blocks the scripts), then extract it.
 3. Double-click **`Start-Backup.bat`** and confirm the administrator prompt.
 
@@ -62,9 +62,9 @@ If Windows still runs on the new PC: start the tool there and choose **6**. Its 
 3. The **restore menu appears by itself**. Choose **1**.
    (2 = normal Windows recovery, 3 = command prompt.)
    If the backup contains other drives, the tool asks for each whether to restore it. They become **separate partitions on the same target disk**: as big as the original if the disk is big enough, otherwise only as big as needed.
-4. If there are drivers in `\Drivers` on the stick, the tool asks **which folder** belongs to this PC (`0` = none), so the drivers of other devices do not end up on every PC. The chosen drivers are **loaded right away** – before the disk is chosen – so disks behind Intel RST/VMD show up. Later they are also added to the restored Windows, without asking again.
+4. If there are drivers in `\Drivers` on the stick, the tool asks **which folder** belongs to this PC (`0` = none), so the drivers of other devices do not end up on every PC. Its **disk drivers** (e.g. Intel RST/VMD) are **loaded right away** – before the disk is chosen – so the disk shows up. All drivers of the folder are added to the restored Windows later, without asking again.
 5. Choose the target disk by its number. The tool **prevents** choosing the stick with the backup or a disk that is too small.
-   If the disk is still not in the list, type **D** to choose and load drivers again.
+   If the disk is still not in the list, type **D** to choose a driver folder and load its disk drivers.
 6. Type `YES` and wait (about 30–75 minutes). The tool also enables Windows' own disk drivers (AHCI, NVMe, Intel RST) automatically.
 7. At the end a **summary** appears (backup, target disk, extra drives, drivers, duration – also in `restore.log`). Unplug the stick and press a key. The PC restarts. On the first start on new hardware Windows sets up drivers and may restart 1–2 times – that is normal.
 

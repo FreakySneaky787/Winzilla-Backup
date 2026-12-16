@@ -130,7 +130,7 @@ diskpart /s "%TEMP%\dp_list.txt"
 echo.
 if defined SRCDISK echo Disk %SRCDISK% is the stick / disk with the backup - do NOT choose it!
 if defined TOTALNEED echo The target needs at least %TOTALNEED% GB.
-echo Target disk not in the list? Then type  D  (loads drivers from the driver folder).
+echo Target disk not in the list? Then type  D  (loads disk drivers from the driver folder).
 echo To cancel, type  X .
 set "DISK="
 set /p "DISK=Number of the TARGET disk: "
@@ -214,13 +214,16 @@ if errorlevel 1 (call :log "ERROR while partitioning." & goto :end)
 if not exist %WINL%:\ (call :log "ERROR: Drive %WINL%: was not created." & goto :end)
 
 rem ---- 6) Restore the image ----
+rem DISM's temporary files go to the new disk, not into the small RAM disk of the restore environment
+set "SCR=%WINL%:\SB_Scratch"
+md "%SCR%" >nul 2>&1
 call :log "Restoring Windows to %WINL%:\ (takes a while) ..."
 if "%MODE%"=="esd" (
-  dism /Apply-Image /ImageFile:"%SRC%\image.esd" /Index:1 /ApplyDir:%WINL%:\ /LogPath:"%SRC%\dism_restore.log"
+  dism /Apply-Image /ImageFile:"%SRC%\image.esd" /Index:1 /ApplyDir:%WINL%:\ /ScratchDir:"%SCR%" /LogPath:"%SRC%\dism_restore.log"
 ) else if "%MODE%"=="wim" (
-  dism /Apply-Image /ImageFile:"%SRC%\image.wim" /Index:1 /ApplyDir:%WINL%:\ /LogPath:"%SRC%\dism_restore.log"
+  dism /Apply-Image /ImageFile:"%SRC%\image.wim" /Index:1 /ApplyDir:%WINL%:\ /ScratchDir:"%SCR%" /LogPath:"%SRC%\dism_restore.log"
 ) else (
-  dism /Apply-Image /ImageFile:"%SRC%\image.swm" /SWMFile:"%SRC%\image*.swm" /Index:1 /ApplyDir:%WINL%:\ /LogPath:"%SRC%\dism_restore.log"
+  dism /Apply-Image /ImageFile:"%SRC%\image.swm" /SWMFile:"%SRC%\image*.swm" /Index:1 /ApplyDir:%WINL%:\ /ScratchDir:"%SCR%" /LogPath:"%SRC%\dism_restore.log"
 )
 if errorlevel 1 (call :log "ERROR: DISM apply failed. See %SRC%\dism_restore.log" & goto :end)
 
@@ -233,7 +236,7 @@ call :bootfix "%WINL%:\Windows\System32\config\SYSTEM"
 if defined DRVDIR (
   call :log "Adding drivers from %DRVDIR% ..."
   set "DRVRES=added from %DRVDIR%"
-  dism /Image:%WINL%:\ /Add-Driver /Driver:"%DRVDIR%" /Recurse /LogPath:"%SRC%\dism_drivers.log" >> "%LOG%" 2>&1
+  dism /Image:%WINL%:\ /Add-Driver /Driver:"%DRVDIR%" /Recurse /ScratchDir:"%SCR%" /LogPath:"%SRC%\dism_drivers.log" >> "%LOG%" 2>&1
   if errorlevel 1 (
     set "DRVRES=added from %DRVDIR%, some did not fit (dism_drivers.log)"
     call :log "WARNING: Not all drivers fit (see dism_drivers.log) - the restore continues."
@@ -241,6 +244,8 @@ if defined DRVDIR (
 ) else (
   call :log "No extra drivers added."
 )
+
+rd /s /q "%SCR%" >nul 2>&1
 
 rem ---- 8) Make it bootable ----
 call :log "Creating boot entries ..."
@@ -382,9 +387,9 @@ if exist "%SRC%\%B%.wim" (set "XF=%SRC%\%B%.wim" & set "XM=wim")
 if exist "%SRC%\%B%.esd" (set "XF=%SRC%\%B%.esd" & set "XM=esd")
 if not defined XF (call :log "ERROR: Image %B% is missing in the backup." & set "EXFAIL=1" & goto :eof)
 if "%XM%"=="swm" (
-  dism /Apply-Image /ImageFile:"%XF%" /SWMFile:"%SRC%\%B%*.swm" /Index:1 /ApplyDir:%TL%:\ /LogPath:"%SRC%\dism_restore_%L%.log"
+  dism /Apply-Image /ImageFile:"%XF%" /SWMFile:"%SRC%\%B%*.swm" /Index:1 /ApplyDir:%TL%:\ /ScratchDir:"%SCR%" /LogPath:"%SRC%\dism_restore_%L%.log"
 ) else (
-  dism /Apply-Image /ImageFile:"%XF%" /Index:1 /ApplyDir:%TL%:\ /LogPath:"%SRC%\dism_restore_%L%.log"
+  dism /Apply-Image /ImageFile:"%XF%" /Index:1 /ApplyDir:%TL%:\ /ScratchDir:"%SCR%" /LogPath:"%SRC%\dism_restore_%L%.log"
 )
 if errorlevel 1 (call :log "WARNING: Drive %L%: was not restored completely - see dism_restore_%L%.log" & set "EXFAIL=1" & goto :eof)
 call :log "  Drive %L%: done."
@@ -428,11 +433,27 @@ if /i "%A%"=="j" set "DRVDIR=%DRVROOT%"
 goto :eof
 
 :loadpe
-rem Loads the chosen drivers into the running restore environment (not yet into Windows)
-call :log "Loading drivers from %DRVDIR% ... (can take a few minutes)"
+rem Loads ONLY the disk controller drivers (class SCSIAdapter / HDC) into the running restore
+rem environment, so the disk shows up. It runs in RAM with very little space: loading all
+rem drivers (graphics etc., often several GB) fills it up and DISM then fails with
+rem "not enough space" (0x80070070). All drivers are added to the restored Windows later.
+call :log "Loading disk drivers from %DRVDIR% ..."
 set "NL=0"
-for /r "%DRVDIR%" %%I in (*.inf) do (drvload "%%I" >nul 2>&1 && set /a NL+=1)
-call :log "  %NL% driver(s) loaded."
+for /r "%DRVDIR%" %%I in (*.inf) do call :loadinf "%%I"
+call :log "  %NL% disk driver(s) loaded - the other drivers are added to Windows later."
+goto :eof
+
+:loadinf
+rem Class of the driver from the .inf ("type" also reads Unicode .inf files).
+rem Disk drivers are small - big .inf files (graphics, audio: several MB) are skipped, reading them takes long.
+set "IC="
+if %~z1 GTR 1000000 goto :eof
+for /f "tokens=1,2 delims==	 " %%a in ('type "%~1" 2^>nul') do if /i "%%a"=="Class" if not defined IC set "IC=%%~b"
+if /i "%IC%"=="SCSIAdapter" goto :loadinf2
+if /i "%IC%"=="HDC" goto :loadinf2
+goto :eof
+:loadinf2
+drvload "%~1" >nul 2>&1 && set /a NL+=1
 goto :eof
 
 :adddrv

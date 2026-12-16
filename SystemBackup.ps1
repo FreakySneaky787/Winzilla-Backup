@@ -40,7 +40,7 @@ try {
         [void][SBConsole]::SetConsoleMode($hIn, [uint32](($mode -bor 0x80) -band 0xFFBF))
     }
 } catch { }
-$script:Version = '0.9.0'
+$script:Version = '0.9.1'
 $BackupFolderName = 'SystemBackup'
 $DriverFolderName = 'Drivers'
 $Fat32Limit = 4000   # MB per part file on FAT32
@@ -1241,6 +1241,9 @@ function Add-RestoreMenu([string]$Wim, [string]$Work) {
             & icacls.exe "$ini" /grant '*S-1-5-32-544:F' | Out-Null
             [IO.File]::SetAttributes($ini, [IO.FileAttributes]::Normal)
         }
+        # More RAM-disk space (X:) for the restore environment: default is only 32 MB,
+        # loading drivers and DISM need more. Not fatal if the image does not support it.
+        & dism.exe /Image:"$mnt" /Set-ScratchSpace:512 | Out-Null
         $iniText = "[LaunchApps]`r`nX:\Windows\System32\wpeinit.exe`r`nX:\Windows\System32\cmd.exe, /c X:\Windows\System32\RestoreMenu.cmd`r`n"
         [IO.File]::WriteAllText($ini, $iniText, [Text.Encoding]::ASCII)
         $ok = $true

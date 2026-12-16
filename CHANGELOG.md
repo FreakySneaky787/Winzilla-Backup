@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.1 – 2026-12-17 (pre-release)
+
+### Fixed
+- Restore failed with "not enough space" (DISM 0x80070070) although the target disk was big enough, when a driver folder was chosen. All drivers (often several GB) were loaded into the small RAM disk of the restore environment. Now only the disk controller drivers (Intel RST/VMD etc.) are loaded before the disk choice; all drivers are still added to the restored Windows.
+- DISM now keeps its temporary files on the new disk instead of the RAM disk.
+- The boot stick gets more RAM-disk space for the restore environment (update it with option 2).
+
 ## 0.9.0 – 2026-12-16 (pre-release)
 
 First public release.
