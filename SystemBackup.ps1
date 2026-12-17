@@ -7,7 +7,8 @@
 #  questions (answers come from the parameters / -AnswersJson) - interface for a GUI.
 # ============================================================
 param(
-    [ValidateSet('ListDrives', 'Status', 'PreCheck', 'Estimate', 'DriverStatus', 'Backup', 'Verify',
+    [ValidateSet('ListDrives', 'ListDisks', 'Status', 'PreCheck', 'Estimate', 'DriverStatus',
+                 'ListBigFiles', 'ListForeignApps', 'ListGhostDevices', 'Backup', 'Verify',
                  'ExportDrivers', 'InstallDrivers', 'AfterMove', 'CreateBootStick', 'UpdateBootStick')]
     [string]$Action,
     [string]$Target,          # target / backup drive letter, e.g. E
@@ -62,7 +63,8 @@ if ($AnswersJson) {
 # Read-only actions also work without them (a GUI can show information before it asks for elevation).
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
     [Security.Principal.WindowsBuiltInRole]::Administrator)
-$readOnly = $Action -in 'ListDrives', 'Status', 'PreCheck', 'Estimate', 'DriverStatus'
+$readOnly = $Action -in 'ListDrives', 'ListDisks', 'Status', 'PreCheck', 'Estimate', 'DriverStatus',
+                       'ListBigFiles', 'ListForeignApps', 'ListGhostDevices'
 if (-not $isAdmin -and $Action -and -not $readOnly) {
     Write-Host "Action $Action needs administrator rights." -ForegroundColor Red
     Send-Event 'error' @{ text = "Action $Action needs administrator rights."; code = 5 }
@@ -866,11 +868,16 @@ function Remove-ForeignApps {
     }
 }
 
-function Remove-GhostDevices {
+function Get-GhostDevices {
     # Devices of the OLD PC that are no longer present (old chipset, graphics, WLAN, camera ...)
     $classes = @('System', 'Display', 'Net', 'HDC', 'SCSIAdapter', 'Processor', 'Firmware', 'Extension', 'SoftwareComponent',
                  'MEDIA', 'Camera', 'Image', 'Battery', 'Sensor', 'Biometric', 'Monitor', 'SecurityDevices', 'DiskDrive', 'USB')
-    $ghosts = @(Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { -not $_.Present -and $_.Class -in $classes })
+    @(Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { -not $_.Present -and $_.Class -in $classes })
+}
+
+function Remove-GhostDevices {
+    # Devices of the OLD PC that are no longer present (old chipset, graphics, WLAN, camera ...)
+    $ghosts = @(Get-GhostDevices)
     if (-not $ghosts) { Write-Check ok 'No leftover devices of the old PC.'; return }
     Write-Host "$($ghosts.Count) device(s) of the old PC are still registered, e.g.:"
     foreach ($g in ($ghosts | Select-Object -First 12)) {
@@ -1821,6 +1828,38 @@ function Invoke-Action([string]$Name) {
                 $dp = @(Get-DriverProblems | ForEach-Object { [pscustomobject]@{ Class = $_.Class; Name = $_.FriendlyName; InstanceId = $_.InstanceId; Status = [string]$_.Status } })
                 [void](Show-DriverProblems)
                 Send-Event 'result' @{ action = $Name; problems = $dp }
+            }
+            'ListDisks' {
+                # USB disks for CreateBootStick (same filter as there)
+                $dl = @(Get-Disk | Where-Object { $_.BusType -eq 'USB' -and -not $_.IsSystem -and -not $_.IsBoot } | Sort-Object Number |
+                    ForEach-Object { [pscustomobject]@{ Number = $_.Number; Name = $_.FriendlyName; SizeBytes = [int64]$_.Size } })
+                foreach ($x in $dl) { Write-Host ('Disk {0}: {1} {2}' -f $x.Number, $x.Name, (Format-GB $x.SizeBytes)) }
+                Send-Event 'result' @{ action = $Name; disks = $dl }
+            }
+            'ListBigFiles' {
+                # Same order as the numbers for 'backup.bigfiles.exclude' (with the same -Drives)
+                $cloud = @(Get-CloudRoots)
+                $ls = @([string]$env:SystemDrive[0]) + @(([string]$script:Answers['backup.drives']) -split '\s+' | Where-Object { $_ })
+                $all = @(foreach ($L in $ls) {
+                    $cf = @($cloud | Where-Object { $_.StartsWith("${L}:\", [StringComparison]::OrdinalIgnoreCase) })
+                    Find-BigFiles "${L}:\" 30GB $cf
+                })
+                $n = 0
+                $bl = @($all | Sort-Object Length -Descending | ForEach-Object { $n++; [pscustomobject]@{ Number = $n; Path = $_.FullName; Bytes = [int64]$_.Length } })
+                foreach ($x in $bl) { Write-Host ('{0,2} = {1,9}  {2}' -f $x.Number, (Format-GB $x.Bytes), $x.Path) }
+                Send-Event 'result' @{ action = $Name; files = $bl }
+            }
+            'ListForeignApps' {
+                # Same order as the numbers for 'aftermove.uninstall'
+                $n = 0
+                $al = @(Get-ForeignApps | ForEach-Object { $n++; [pscustomobject]@{ Number = $n; Name = $_.Name; Vendor = $_.Vendor } })
+                foreach ($x in $al) { Write-Host ('{0,2} = [{1}] {2}' -f $x.Number, $x.Vendor, $x.Name) }
+                Send-Event 'result' @{ action = $Name; apps = $al }
+            }
+            'ListGhostDevices' {
+                $gl = @(Get-GhostDevices | ForEach-Object { [pscustomobject]@{ Class = $_.Class; Name = $(if ($_.FriendlyName) { $_.FriendlyName } else { $_.InstanceId }); InstanceId = $_.InstanceId } })
+                Write-Host "$($gl.Count) device(s) of the old PC are still registered."
+                Send-Event 'result' @{ action = $Name; devices = $gl }
             }
             'Backup'          { Start-SystemBackup }
             'Verify'          { Test-Backup }
