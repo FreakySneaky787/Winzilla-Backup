@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- Interface for a GUI / automation: `-Action` runs one task without questions (answers via parameters or `-AnswersJson`), `-Json` sends machine-readable events (progress in percent, log, checks, result), fixed exit codes, cancel via a flag file. Without `-Action` the console menu works as before.
+
 ## 0.9.1 – 2026-12-17 (pre-release)
 
 ### Fixed

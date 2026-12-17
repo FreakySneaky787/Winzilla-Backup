@@ -3,13 +3,73 @@
 #  Saves drive C: (and optionally more drives) as a compressed image on a USB stick / external disk.
 #  Restore: boot from the boot stick (see README.md / Restore.cmd)
 # ============================================================
+#  Without -Action the console menu starts. With -Action the tool runs one task without
+#  questions (answers come from the parameters / -AnswersJson) - interface for a GUI.
+# ============================================================
+param(
+    [ValidateSet('ListDrives', 'Status', 'PreCheck', 'Estimate', 'DriverStatus', 'Backup', 'Verify',
+                 'ExportDrivers', 'InstallDrivers', 'AfterMove', 'CreateBootStick', 'UpdateBootStick')]
+    [string]$Action,
+    [string]$Target,          # target / backup drive letter, e.g. E
+    [string]$Drives,          # extra drives to back up, e.g. "D,F" (C: is always included)
+    [ValidateSet('Normal', 'Fast')]
+    [string]$Mode = 'Normal',
+    [switch]$Esd,             # maximum compression (only with -Mode Normal)
+    [switch]$SkipAv,          # exclude DISM / target folder from virus scanning during the task
+    [string]$Staging,         # staging drive letter, 0 = none, empty = best one if needed
+    [switch]$Replace,         # replace an existing backup / driver folder
+    [string]$Disk,            # disk number for CreateBootStick
+    [string]$AnswersJson,     # further answers: '{"backup.bigfiles.search":"y", ...}'
+    [switch]$Json             # machine-readable events (one JSON object per line) on stdout
+)
 
 $ErrorActionPreference = 'Stop'
+$script:NonInteractive = [bool]$Action
+$script:JsonOut  = [bool]$Json
+$script:ExitCode = 0
+$script:CancelFlag = Join-Path $env:ProgramData 'SystemBackup_cancel.flag'
+if ($script:JsonOut) { try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { } }
 
-# ---- Restart as administrator if needed ----
+function Send-Event([string]$Type, [hashtable]$Data = @{}) {
+    # One JSON object per line on stdout (only with -Json)
+    if (-not $script:JsonOut) { return }
+    $o = [ordered]@{ event = $Type; time = (Get-Date -Format 's') }
+    foreach ($k in $Data.Keys) { $o[$k] = $Data[$k] }
+    [Console]::Out.WriteLine(($o | ConvertTo-Json -Compress -Depth 6))
+}
+
+function Set-Title([string]$Text) {
+    # The window title cannot be set without a console window (e.g. started hidden by a GUI)
+    try { $Host.UI.RawUI.WindowTitle = $Text } catch { }
+}
+
+# Answers for -Action: parameters first, -AnswersJson overrides
+$script:Answers = @{}
+if ($Target)  { $script:Answers['target.drive'] = $Target }
+if ($Drives)  { $script:Answers['backup.drives'] = (@($Drives -split '[\s,;:]+' | Where-Object { $_ -and $_ -ne ([string]$env:SystemDrive[0]) }) -join ' ') }
+$script:Answers['backup.mode'] = if ($Mode -eq 'Fast') { '2' } else { '1' }
+if ($Esd)     { $script:Answers['backup.esd'] = 'y' }
+if ($SkipAv)  { $script:Answers['backup.skipav'] = 'y'; $script:Answers['drivers.export.skipav'] = 'y' }
+if ($PSBoundParameters.ContainsKey('Staging')) { $script:Answers['backup.staging'] = $Staging }
+if ($Replace) { $script:Answers['backup.replace'] = 'y'; $script:Answers['drivers.export.replace'] = 'y' }
+if ($Disk)    { $script:Answers['bootstick.disk'] = $Disk }
+if ($AnswersJson) {
+    try { foreach ($pr in ($AnswersJson | ConvertFrom-Json).PSObject.Properties) { $script:Answers[$pr.Name] = [string]$pr.Value } }
+    catch { Send-Event 'error' @{ text = "AnswersJson is not valid JSON: $($_.Exception.Message)" }; exit 6 }
+}
+
+# ---- Administrator rights ----
+# Read-only actions also work without them (a GUI can show information before it asks for elevation).
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
     [Security.Principal.WindowsBuiltInRole]::Administrator)
-if (-not $isAdmin) {
+$readOnly = $Action -in 'ListDrives', 'Status', 'PreCheck', 'Estimate', 'DriverStatus'
+if (-not $isAdmin -and $Action -and -not $readOnly) {
+    Write-Host "Action $Action needs administrator rights." -ForegroundColor Red
+    Send-Event 'error' @{ text = "Action $Action needs administrator rights."; code = 5 }
+    Send-Event 'done' @{ action = $Action; ok = $false; exitCode = 5 }
+    exit 5
+}
+if (-not $isAdmin -and -not $Action) {
     try {
         Start-Process powershell.exe -Verb RunAs -ArgumentList @(
             '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"")
@@ -20,7 +80,7 @@ if (-not $isAdmin) {
     exit
 }
 
-$Host.UI.RawUI.WindowTitle = 'Winzilla Backup (Administrator)'
+Set-Title 'Winzilla Backup (Administrator)'
 $script:LogFile = $null
 
 # ---- Turn off the console's QuickEdit mode ----
@@ -66,7 +126,10 @@ function Save-ToolFiles([string]$DestDir, [string[]]$Names) {
 function Write-Log {
     param([string]$Text, [string]$Color = 'White')
     $line = '{0}  {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Text
-    Write-Host $Text -ForegroundColor $Color
+    if ($script:JsonOut) {
+        $lvl = switch ($Color) { 'Red' { 'error' } 'Yellow' { 'warning' } 'Green' { 'success' } default { 'info' } }
+        Send-Event 'log' @{ level = $lvl; text = $Text }
+    } else { Write-Host $Text -ForegroundColor $Color }
     # Log errors (e.g. drive unplugged) must never stop the script
     if ($script:LogFile) { try { Add-Content -Path $script:LogFile -Value $line -Encoding UTF8 -ErrorAction Stop } catch { } }
 }
@@ -86,19 +149,47 @@ function Set-KeepAwake([bool]$On) {
 function Invoke-DismWithStatus {
     # Runs DISM and shows elapsed time + image size meanwhile (window title + one line every 5 min),
     # so you can see it is still working - also in the long phase without a progress bar.
+    # With -Json: DISM's output is read from a file and sent as 'progress' events (percent).
+    # Cancel: a GUI creates %ProgramData%\SystemBackup_cancel.flag -> DISM is stopped, everything is cleaned up.
     param([string]$Arguments, [string]$WatchFile, [string]$WatchDrive)
-    $p = Start-Process -FilePath "$env:SystemRoot\System32\dism.exe" -ArgumentList $Arguments -NoNewWindow -PassThru
+    $phase = switch -regex ($Arguments) { '^/Capture' { 'capture' } '^/Export' { 'esd' } '^/Split' { 'split' } default { 'dism' } }
+    $outFile = $null
+    if ($script:JsonOut) {
+        $outFile = Join-Path $env:TEMP "SystemBackup_dism_$PID.txt"
+        $p = Start-Process -FilePath "$env:SystemRoot\System32\dism.exe" -ArgumentList $Arguments -NoNewWindow -PassThru -RedirectStandardOutput $outFile
+    } else {
+        $p = Start-Process -FilePath "$env:SystemRoot\System32\dism.exe" -ArgumentList $Arguments -NoNewWindow -PassThru
+    }
     $null = $p.Handle   # needed so ExitCode is available later
     $t0 = Get-Date
     $lastLine = $t0
+    $wait = if ($script:JsonOut) { 2000 } else { 15000 }
     Set-KeepAwake $true   # the PC must not go to sleep while DISM runs
     try {
-    while (-not $p.WaitForExit(15000)) {
+    while (-not $p.WaitForExit($wait)) {
         $min  = [int]((Get-Date) - $t0).TotalMinutes
         $size = 0
         try { $size = ([IO.FileInfo]$WatchFile).Length } catch { }
+        if (Test-Path -LiteralPath $script:CancelFlag) {
+            try { $p.Kill(); [void]$p.WaitForExit(30000) } catch { }
+            $script:ExitCode = 2
+            throw 'Cancelled by the user.'
+        }
+        if ($outFile) {
+            $pct = $null
+            try {
+                $fs = [IO.File]::Open($outFile, 'Open', 'Read', 'ReadWrite')
+                try {
+                    if ($fs.Length -gt 4096) { [void]$fs.Seek(-4096, 'End') }
+                    $tail = (New-Object IO.StreamReader($fs)).ReadToEnd()
+                } finally { $fs.Dispose() }
+                $m = [regex]::Matches($tail, '(\d{1,3}(?:[.,]\d)?)\s*%')
+                if ($m.Count) { $pct = [double]($m[$m.Count - 1].Groups[1].Value -replace ',', '.') }
+            } catch { }
+            Send-Event 'progress' @{ phase = $phase; percent = $pct; elapsedSec = [int]((Get-Date) - $t0).TotalSeconds; bytes = [int64]$size }
+        }
         $status = '{0} min, image so far {1}' -f $min, (Format-GB $size)
-        $Host.UI.RawUI.WindowTitle = "Winzilla Backup running ... $status"
+        Set-Title "Winzilla Backup running ... $status"
         if ($WatchDrive -and -not (Test-Path -LiteralPath "$WatchDrive\")) {
             Write-Host "`nWARNING: Target drive $WatchDrive is no longer reachable!" -ForegroundColor Red
         }
@@ -110,8 +201,12 @@ function Invoke-DismWithStatus {
             $lastLine = Get-Date
         }
     }
-    } finally { Set-KeepAwake $false }
-    $Host.UI.RawUI.WindowTitle = 'Winzilla Backup (Administrator)'
+    } finally {
+        Set-KeepAwake $false
+        if ($outFile) { Remove-Item -LiteralPath $outFile -Force -ErrorAction SilentlyContinue }
+    }
+    Set-Title 'Winzilla Backup (Administrator)'
+    Send-Event 'progress' @{ phase = $phase; percent = 100; elapsedSec = [int]((Get-Date) - $t0).TotalSeconds; done = $true; dismExitCode = $p.ExitCode }
     return $p.ExitCode
 }
 
@@ -119,10 +214,28 @@ function Format-GB([double]$Bytes) { '{0:N1} GB' -f ($Bytes / 1GB) }
 
 function Test-YesAnswer([string]$Answer) { return ($Answer.Trim() -match '^(y|yes|j|ja)$') }
 
-function Confirm-Yes([string]$Question, [switch]$Quiet) {
+function Read-Answer([string]$Id, [string]$Prompt, [string]$Default = '', [switch]$Required) {
+    # Console: asks the user. With -Action: takes the answer from the parameters / -AnswersJson,
+    # otherwise the (safe) default. $Id is the name of the answer (see the handover document).
+    if (-not $script:NonInteractive) { return [string](Read-Host $Prompt) }
+    if ($script:Answers.ContainsKey($Id)) { $a = $script:Answers[$Id]; $src = 'given' }
+    elseif ($Required) {
+        $script:ExitCode = 6
+        Send-Event 'error' @{ text = "Answer '$Id' is missing ($Prompt)."; id = $Id; code = 6 }
+        throw "Answer '$Id' is missing ($Prompt)."
+    } else { $a = $Default; $src = 'default' }
+    Write-Host "$Prompt : $a  [$Id, $src]"
+    Send-Event 'answer' @{ id = $Id; value = $a; source = $src; question = $Prompt }
+    return [string]$a
+}
+
+function Confirm-Yes([string]$Question, [switch]$Quiet, [string]$Id = 'confirm', [string]$Default = 'n') {
     # -Quiet: for optional questions (no 'Cancelled.' after n)
-    if (Test-YesAnswer (Read-Host "$Question (y/n)")) { return $true }
-    if (-not $Quiet) { Write-Host 'Cancelled.' -ForegroundColor Yellow }
+    if (Test-YesAnswer (Read-Answer $Id "$Question (y/n)" $Default)) { return $true }
+    if (-not $Quiet) {
+        Write-Host 'Cancelled.' -ForegroundColor Yellow
+        if ($script:NonInteractive -and -not $script:ExitCode) { $script:ExitCode = 2 }
+    }
     return $false
 }
 
@@ -134,7 +247,7 @@ function Select-TargetDrive {
         $_.FileSystemLabel -ne 'BOOT'
     } | Sort-Object DriveLetter)
 
-    if (-not $vols) { Write-Host 'No external drive found. Connect a USB stick or disk.' -ForegroundColor Red; return $null }
+    if (-not $vols) { Write-Host 'No external drive found. Connect a USB stick or disk.' -ForegroundColor Red; $script:ExitCode = 6; return $null }
 
     Write-Host ''
     Write-Host 'Available drives:'
@@ -142,9 +255,9 @@ function Select-TargetDrive {
         '  {0}:  {1,-20} {2,-6} free {3} of {4}' -f $v.DriveLetter, $v.FileSystemLabel, $v.FileSystem,
             (Format-GB $v.SizeRemaining), (Format-GB $v.Size) | Write-Host
     }
-    $letter = (Read-Host 'Target drive letter (e.g. E)').Trim().TrimEnd(':', '\').ToUpper()
+    $letter = (Read-Answer 'target.drive' 'Target drive letter (e.g. E)' -Required).Trim().TrimEnd(':', '\').ToUpper()
     $sel = $vols | Where-Object { [string]$_.DriveLetter -eq $letter } | Select-Object -First 1
-    if (-not $sel) { Write-Host "Invalid choice: '$letter'." -ForegroundColor Red; return $null }
+    if (-not $sel) { Write-Host "Invalid choice: '$letter'." -ForegroundColor Red; $script:ExitCode = 6; return $null }
     return $sel
 }
 
@@ -214,7 +327,7 @@ function Convert-TargetToExFat($Vol) {
     $files = @(Get-ChildItem -LiteralPath "${L}:\" -Force -ErrorAction SilentlyContinue | Where-Object Name -ne 'System Volume Information')
     Write-Host ("WARNING: Reformatting ERASES EVERYTHING on {0}: (used: {1}, {2} entries)" -f $L,
         (Format-GB ($Vol.Size - $Vol.SizeRemaining)), $files.Count) -ForegroundColor Red
-    $a = (Read-Host "Reformat ${L}: to exFAT? Type YES (anything else keeps FAT32)").Trim()
+    $a = (Read-Answer 'target.exfat' "Reformat ${L}: to exFAT? Type YES (anything else keeps FAT32)").Trim()
     if ($a -ne 'yes') { Write-Host 'Keeping FAT32.'; return $Vol }
 
     $label = if ($Vol.FileSystemLabel) { $Vol.FileSystemLabel } else { 'BACKUP' }
@@ -425,7 +538,7 @@ function Select-ExtraVolumes([string]$TargetLetter) {
         '  {0}:  {1,-20} {2,-6} used {3} of {4}' -f $v.DriveLetter, $v.FileSystemLabel, $v.FileSystem,
             (Format-GB ($v.Size - $v.SizeRemaining)), (Format-GB $v.Size) | Write-Host
     }
-    $in = (Read-Host "Enter letters (e.g. D or D E), Enter = only ${main}:").ToUpper()
+    $in = (Read-Answer 'backup.drives' "Enter letters (e.g. D or D E), Enter = only ${main}:").ToUpper()
     $sel = @()
     foreach ($l in @($in -split '[\s,;:\\]+' | Where-Object { $_ })) {
         $v = $cands | Where-Object { [string]$_.DriveLetter -eq $l } | Select-Object -First 1
@@ -448,7 +561,7 @@ function Select-StagingDir([string]$TargetLetter, [int64]$NeedStage) {
         '  {0}:  {1,-20} free {2}  ({3})' -f $v.DriveLetter, $v.FileSystemLabel, (Format-GB $v.SizeRemaining), $hint | Write-Host
     }
     $best = [string]$cands[0].DriveLetter
-    $in = (Read-Host "Drive for staging (Enter = $best, 0 = none)").Trim().TrimEnd(':', '\').ToUpper()
+    $in = (Read-Answer 'backup.staging' "Drive for staging (Enter = $best, 0 = none)").Trim().TrimEnd(':', '\').ToUpper()
     if ($in -eq '0') { return $null }
     if (-not $in) { $in = $best }
     $v = $cands | Where-Object { [string]$_.DriveLetter -eq $in } | Select-Object -First 1
@@ -518,7 +631,7 @@ function Select-BigFiles($Items) {
     # Offers to EXCLUDE very big files (30 GB and more) from the backup. Nothing is deleted on the PC.
     Write-Host ''
     Write-Host 'Option: find very big files (30 GB and more, e.g. virtual machines) and exclude them from the backup if you want.'
-    if (-not (Test-YesAnswer (Read-Host 'Search for very big files? (y/n)'))) { return }
+    if (-not (Test-YesAnswer (Read-Answer 'backup.bigfiles.search' 'Search for very big files? (y/n)' 'n'))) { return }
     Write-Host 'Searching for very big files (30 GB and more) - takes 1-3 minutes ...'
     $big = @()
     foreach ($it in $Items) {
@@ -541,7 +654,7 @@ function Select-BigFiles($Items) {
     Write-Host '  Only exclude what is saved elsewhere or no longer needed.' -ForegroundColor Red
     Write-Host '  ================================================================' -ForegroundColor Red
     Write-Host '  (NOTHING is deleted on this PC - the files are just left out of the backup.)'
-    $in = (Read-Host 'Numbers to EXCLUDE (e.g. 1 3), A = all, Enter = exclude nothing').Trim()
+    $in = (Read-Answer 'backup.bigfiles.exclude' 'Numbers to EXCLUDE (e.g. 1 3), A = all, Enter = exclude nothing').Trim()
     if (-not $in) { Write-Host 'Nothing is excluded.'; return }
     $sel = @()
     if ($in -match '^[Aa]$') { $sel = $big }
@@ -557,7 +670,7 @@ function Select-BigFiles($Items) {
     Write-Host ''
     Write-Host 'These files will NOT be backed up:' -ForegroundColor Red
     foreach ($b in $sel) { '  {0,9}  {1}' -f (Format-GB $b.File.Length), $b.File.FullName | Write-Host -ForegroundColor Red }
-    $ok = (Read-Host 'Really exclude them? They will be missing after a restore! Type YES to confirm').Trim()
+    $ok = (Read-Answer 'backup.bigfiles.confirm' 'Really exclude them? They will be missing after a restore! Type YES to confirm').Trim()
     if ($ok -ne 'yes') { Write-Host 'Cancelled - nothing is excluded.' -ForegroundColor Yellow; return }
     foreach ($b in $sel) {
         $b.Item.Excl += ('\' + $b.File.FullName.Substring(3))   # path relative to the drive, e.g. \Users\...\ext4.vhdx
@@ -602,6 +715,8 @@ function Get-DesktopUser {
 
 function Write-Check([string]$Kind, [string]$Text) {
     # [OK] green, [!] yellow, [i] gray
+    Send-Event 'check' @{ kind = $Kind; text = $Text }
+    if ($script:JsonOut) { return }
     switch ($Kind) {
         'ok'   { Write-Host "  [OK] $Text" -ForegroundColor Green }
         'warn' { Write-Host "  [!]  $Text" -ForegroundColor Yellow }
@@ -648,7 +763,7 @@ function Show-PreMoveCheck {
     $pl = (Get-ItemProperty -LiteralPath $plKey -ErrorAction SilentlyContinue).DevicePasswordLessBuildVersion
     if ($pl -eq 2) {
         Write-Check warn '"Only allow Windows Hello sign-in" is ON. The password option is then hidden on the sign-in screen.'
-        if (Confirm-Yes '  Turn it off now, so you can sign in with your password on the new PC?' -Quiet) {
+        if (Confirm-Yes '  Turn it off now, so you can sign in with your password on the new PC?' -Quiet -Id 'precheck.passwordless') {
             try {
                 Set-ItemProperty -LiteralPath $plKey -Name DevicePasswordLessBuildVersion -Value 0 -Type DWord -ErrorAction Stop
                 Write-Check ok 'Turned off. (You can turn it on again on the new PC: Settings > Accounts > Sign-in options.)'
@@ -732,7 +847,7 @@ function Remove-ForeignApps {
     Write-Host 'These programs probably belong to the OLD PC (other manufacturer or graphics/chipset):' -ForegroundColor Yellow
     for ($i = 0; $i -lt $apps.Count; $i++) { '  {0,2} = [{1}] {2}' -f ($i + 1), $apps[$i].Vendor, $apps[$i].Name | Write-Host }
     Write-Host '  Only remove what you do not need - when in doubt, keep it.' -ForegroundColor DarkGray
-    $in = (Read-Host 'Numbers to UNINSTALL (e.g. 1 3), A = all, Enter = none').Trim()
+    $in = (Read-Answer 'aftermove.uninstall' 'Numbers to UNINSTALL (e.g. 1 3), A = all, Enter = none').Trim()
     if (-not $in) { return }
     $sel = if ($in -match '^[Aa]$') { $apps } else {
         @($in -split '[\s,;]+' | Where-Object { $_ -match '^\d{1,5}$' -and [int]$_ -ge 1 -and [int]$_ -le $apps.Count } |
@@ -764,7 +879,7 @@ function Remove-GhostDevices {
     }
     if ($ghosts.Count -gt 12) { Write-Host "  ... and $($ghosts.Count - 12) more" }
     Write-Host '  (Harmless to remove: if a device is plugged in again, Windows simply sets it up again.)' -ForegroundColor DarkGray
-    if (-not (Confirm-Yes 'Remove these old devices?')) { return }
+    if (-not (Confirm-Yes 'Remove these old devices?' -Quiet -Id 'aftermove.ghosts')) { return }
     $n = 0
     foreach ($g in $ghosts) {
         & pnputil.exe /remove-device "$($g.InstanceId)" | Out-Null
@@ -791,7 +906,7 @@ function Start-AfterMove {
             Write-Check warn "Windows is NOT activated ($($lic.Caption))."
             if ($lic.FwKey -and $lic.FwEdition -and $lic.FwEdition -eq $lic.Edition) {
                 Write-Check info "This PC has a matching license built in ($($lic.FwEdition))."
-                if (Confirm-Yes 'Activate Windows with it now?' -Quiet) {
+                if (Confirm-Yes 'Activate Windows with it now?' -Quiet -Id 'aftermove.activate') {
                     $slmgr = "$env:SystemRoot\System32\slmgr.vbs"
                     & cscript.exe //nologo $slmgr /ipk $lic.FwKey | Out-Null
                     & cscript.exe //nologo $slmgr /ato | Out-Null
@@ -805,7 +920,7 @@ function Start-AfterMove {
                 Write-Check info 'No license built into this PC. If your license is linked to your Microsoft account, use'
                 Write-Check info 'Settings > Activation > Troubleshoot > "I changed hardware on this device recently".'
             }
-            if (Confirm-Yes 'Open the activation settings?' -Quiet) { Start-Process 'ms-settings:activation' }
+            if (Confirm-Yes 'Open the activation settings?' -Quiet -Id 'aftermove.openactivation') { Start-Process 'ms-settings:activation' }
         }
     } catch { Write-Check info "Activation could not be checked ($($_.Exception.Message))." }
 
@@ -813,7 +928,7 @@ function Start-AfterMove {
     Write-Host ''
     Write-Host '[2/7] Computer name' -ForegroundColor Cyan
     Write-Host "This PC is called '$($env:COMPUTERNAME)' - the same as the old PC. Two PCs with the same name cause trouble in the network."
-    $name = (Read-Host 'New name (letters, numbers, -; max. 15 characters; Enter = keep)').Trim()
+    $name = (Read-Answer 'aftermove.rename' 'New name (letters, numbers, -; max. 15 characters; Enter = keep)').Trim()
     if ($name) {
         if ($name -notmatch '^[A-Za-z0-9-]{1,15}$' -or $name -match '^\d+$') {
             Write-Check warn "'$name' is not a valid name - kept the old one."
@@ -827,7 +942,7 @@ function Start-AfterMove {
     Write-Host ''
     Write-Host '[3/7] Drivers' -ForegroundColor Cyan
     $missing = Show-DriverProblems
-    if ($missing -gt 0 -or (Confirm-Yes 'Look for driver updates anyway?' -Quiet)) {
+    if ($missing -gt 0 -or (Confirm-Yes 'Look for driver updates anyway?' -Quiet -Id 'aftermove.drivers')) {
         # Repair-Drivers asks itself for Windows Update and the driver folder
         if (Repair-Drivers -Quiet) { $reboot = $true }
     }
@@ -850,7 +965,7 @@ function Start-AfterMove {
         $max  = (Get-PartitionSupportedSize -DriveLetter $script:MainDrive -ErrorAction Stop).SizeMax
         if ($max - $part.Size -gt 1GB) {
             Write-Check warn "$(Format-GB ($max - $part.Size)) of the disk are unused behind $($script:MainDrive):."
-            if (Confirm-Yes "Add this space to $($script:MainDrive):?" -Quiet) {
+            if (Confirm-Yes "Add this space to $($script:MainDrive):?" -Quiet -Id 'aftermove.extend') {
                 Resize-Partition -DriveLetter $script:MainDrive -Size $max -ErrorAction Stop
                 Write-Check ok "$($script:MainDrive): now uses the whole space."
             }
@@ -863,11 +978,11 @@ function Start-AfterMove {
     Write-Check info 'Set up PIN / fingerprint / face again: they do not move with the backup.'
     Write-Check info 'Sign in again to Outlook, Teams and OneDrive - cloud folders then download again.'
     Write-Check info 'Run Windows Update once (Settings > Windows Update).'
-    if (Confirm-Yes 'Open the sign-in options now (to set up the PIN)?' -Quiet) { Start-Process 'ms-settings:signinoptions' }
+    if (Confirm-Yes 'Open the sign-in options now (to set up the PIN)?' -Quiet -Id 'aftermove.signin') { Start-Process 'ms-settings:signinoptions' }
 
     Write-Host ''
     Write-Host 'Move finished.' -ForegroundColor Green
-    if ($reboot -and (Confirm-Yes 'A restart is needed. Restart now?' -Quiet)) { Restart-Computer -Force }
+    if ($reboot -and (Confirm-Yes 'A restart is needed. Restart now?' -Quiet -Id 'aftermove.restart')) { Restart-Computer -Force }
 }
 
 # ============================================================
@@ -875,8 +990,9 @@ function Start-AfterMove {
 # ============================================================
 
 function Start-SystemBackup {
+    $script:ExitCode = 2   # = not completed; set to 0 on success or to a specific error code
     Show-PreMoveCheck
-    if (-not (Confirm-Yes 'Continue with the backup?')) { return }
+    if (-not (Confirm-Yes 'Continue with the backup?' -Id 'backup.continue' -Default 'y')) { return }
 
     $target = Select-TargetDrive
     if (-not $target) { return }
@@ -925,7 +1041,7 @@ function Start-SystemBackup {
     Write-Host 'How should the backup be made?'
     Write-Host '  1 = Normal   - smallest image, takes long'
     Write-Host '  2 = Fast     - about 2-3x faster, image about 10-20 % larger'
-    $fast = ((Read-Host 'Mode (1/2, Enter = 1)').Trim() -eq '2')
+    $fast = ((Read-Answer 'backup.mode' 'Mode (1/2, Enter = 1)' '1').Trim() -eq '2')
     $compress = if ($fast) { 'fast' } else { 'max' }
     # Measured: fast mode gave about 46-49 % of the backed-up data -> with some reserve
     $factor   = if ($fast) { 0.55 } else { 0.5 }
@@ -952,7 +1068,7 @@ function Start-SystemBackup {
     if ($old) {
         $oldSize = [int64](($old | Measure-Object Length -Sum).Sum)
         Write-Host ''
-        if (-not (Confirm-Yes "There is already a backup on $drive ($(Format-GB $oldSize)). Replace it?")) { return }
+        if (-not (Confirm-Yes "There is already a backup on $drive ($(Format-GB $oldSize)). Replace it?" -Id 'backup.replace')) { return }
     }
     $freeEff = [int64]$target.SizeRemaining + $oldSize
 
@@ -973,7 +1089,7 @@ function Start-SystemBackup {
     if (-not $isFat32 -and -not $fast) {
         Write-Host ''
         Write-Host 'Option: MAXIMUM compression (ESD). Saves about 25-35 % space, but takes much longer.'
-        $useEsd = Test-YesAnswer (Read-Host 'Use maximum compression? (y/n)')
+        $useEsd = Test-YesAnswer (Read-Answer 'backup.esd' 'Use maximum compression? (y/n)' 'n')
     }
     $final = if ($useEsd) { $esdEst } else { $estimate }
 
@@ -992,14 +1108,14 @@ function Start-SystemBackup {
         }
         $s = Select-StagingDir $T $maxWim
         if ($s) { $stageDir = $s }
-        elseif ($isFat32) { Write-Host 'On FAT32 it does not work without staging.' -ForegroundColor Red; return }
+        elseif ($isFat32) { Write-Host 'On FAT32 it does not work without staging.' -ForegroundColor Red; $script:ExitCode = 3; return }
     }
     $needTarget = if ($stageDir -ne $outDir) { $final } else { $needNoStage }
     if ($freeEff -lt $needTarget) {
         Write-Host ''
         Write-Host "ERROR: Only $(Format-GB $freeEff) free on $drive, about $(Format-GB $needTarget) will probably be needed." -ForegroundColor Red
         Write-Host 'The backup would fail halfway. Solutions: a bigger target, fewer drives, or clean up first.' -ForegroundColor Red
-        if (-not (Confirm-Yes 'Try anyway (the estimate may be too high)?')) { return }
+        if (-not (Confirm-Yes 'Try anyway (the estimate may be too high)?' -Id 'backup.tryanyway')) { $script:ExitCode = 3; return }
     }
 
     # Keep the old backup until the new one is finished - if there is enough space for both.
@@ -1009,14 +1125,14 @@ function Start-SystemBackup {
         Write-Host ''
         Write-Host "There is not enough space to keep the old backup during the new one." -ForegroundColor Yellow
         Write-Host 'It is deleted first. If the new backup fails, there is NO backup left on the drive.' -ForegroundColor Yellow
-        if (-not (Confirm-Yes 'Delete the old backup and continue?')) { return }
+        if (-not (Confirm-Yes 'Delete the old backup and continue?' -Id 'backup.deleteold')) { return }
     }
     $names = ($items | ForEach-Object { "$($_.Letter):" }) -join ', '
     Write-Host ''
     Write-Host 'The Windows virus scanner checks every file DISM reads - this often makes the backup MUCH slower.'
     Write-Host 'Recommended: exclude only DISM and the backup folders from scanning during the backup. This is undone automatically afterwards.'
-    $skipAv = Test-YesAnswer (Read-Host 'Exclude DISM from virus scanning during the backup? (y/n)')
-    if (-not (Confirm-Yes "Start the backup of $names to $outDir?")) { return }
+    $skipAv = Test-YesAnswer (Read-Answer 'backup.skipav' 'Exclude DISM from virus scanning during the backup? (y/n)' 'n')
+    if (-not (Confirm-Yes "Start the backup of $names to $outDir?" -Id 'backup.start' -Default 'y')) { return }
 
     New-Item -ItemType Directory -Path $outDir -Force | Out-Null
     if ($keepOld) {
@@ -1071,7 +1187,11 @@ function Start-SystemBackup {
         $ok = $true
     }
     catch {
-        Write-Log "ERROR: $($_.Exception.Message)" Red
+        $msg = $_.Exception.Message
+        Write-Log "ERROR: $msg" Red
+        if ($script:ExitCode -ne 2 -or $msg -ne 'Cancelled by the user.') {
+            $script:ExitCode = if ($msg -match 'does not fit') { 3 } elseif ($msg -match 'DISM') { 4 } else { 1 }
+        }
     }
     finally {
         if ($staged -and (Test-Path -LiteralPath $stageDir)) { Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue }
@@ -1097,6 +1217,8 @@ function Start-SystemBackup {
     if ($ok) {
         $size = (Get-ChildItem -LiteralPath $outDir -File | Where-Object Name -match '^(image|data_)' | Measure-Object Length -Sum).Sum
         Write-Log ("=== Backup FINISHED in {0:hh\:mm\:ss}. Size: {1} ===" -f $dur, (Format-GB $size)) Green
+        $script:ExitCode = 0
+        Send-Event 'result' @{ action = 'Backup'; folder = $outDir; bytes = [int64]$size; durationSec = [int]$dur.TotalSeconds; log = $script:LogFile }
     } else {
         Write-Log '=== Backup FAILED (the incomplete image was deleted) ===' Red
     }
@@ -1118,7 +1240,7 @@ function Test-Backup {
     foreach ($b in $bases) {
         $f = @("$dir\$b.esd", "$dir\$b.wim", "$dir\$b.swm") | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
         if (-not $f) {
-            if ($b -eq 'image') { Write-Host "No backup found in $dir." -ForegroundColor Red; return }
+            if ($b -eq 'image') { Write-Host "No backup found in $dir." -ForegroundColor Red; $script:ExitCode = 7; return }
             Write-Host "MISSING: $b (esd/wim/swm)" -ForegroundColor Red; $allOk = $false; continue
         }
         Write-Host ''
@@ -1130,7 +1252,8 @@ function Test-Backup {
     if ($allOk) {
         Write-Host 'All images are readable and complete.' -ForegroundColor Green
         Write-Host '(This checks the structure and all parts, not every single file inside.)' -ForegroundColor DarkGray
-    }
+    } else { $script:ExitCode = 7 }
+    Send-Event 'result' @{ action = 'Verify'; folder = $dir; ok = $allOk; images = $bases }
 }
 
 function Test-SwmParts([string]$Dir, [string]$Base) {
@@ -1324,18 +1447,19 @@ function Install-BootFiles([string]$b, [string]$d, [string]$wim, [string]$Work) 
 
 function Update-BootStick {
     # Only renews the BOOT part + tool files. The backup on BACKUP is kept.
+    $script:ExitCode = 2
     $boots = @(Get-Volume | Where-Object { $_.FileSystemLabel -eq 'BOOT' -and $_.DriveLetter })
     if ($boots.Count -ne 1) {
-        Write-Host 'Exactly ONE boot stick (part BOOT) must be connected.' -ForegroundColor Red; return
+        Write-Host 'Exactly ONE boot stick (part BOOT) must be connected.' -ForegroundColor Red; $script:ExitCode = 6; return
     }
     $b = "$($boots[0].DriveLetter):"
     $diskNo = (Get-Partition -DriveLetter $boots[0].DriveLetter).DiskNumber
     $data = Get-Partition -DiskNumber $diskNo | Where-Object { $_.DriveLetter -and $_.DriveLetter -ne [char]0 } |
             Get-Volume | Where-Object FileSystemLabel -eq 'BACKUP' | Select-Object -First 1
-    if (-not $data) { Write-Host 'Part BACKUP not found on the stick.' -ForegroundColor Red; return }
+    if (-not $data) { Write-Host 'Part BACKUP not found on the stick.' -ForegroundColor Red; $script:ExitCode = 6; return }
     $d = "$($data.DriveLetter):"
     Write-Host "Boot stick found: BOOT = $b, BACKUP = $d. The backup is kept."
-    if (-not (Confirm-Yes 'Renew the boot part and tool files?')) { return }
+    if (-not (Confirm-Yes 'Renew the boot part and tool files?' -Id 'bootstick.update' -Default 'y')) { return }
 
     $work = Join-Path $env:TEMP 'SystemBackup_boot'
     if (-not (Clear-BootWork $work)) { return }
@@ -1346,26 +1470,32 @@ function Update-BootStick {
         Write-Host '[2/2] Writing boot files and tool to the stick ...'
         Install-BootFiles $b $d $wim $work
         Write-Host 'Boot stick UPDATED.' -ForegroundColor Green
+        $script:ExitCode = 0
+        Send-Event 'result' @{ action = 'UpdateBootStick'; boot = $b; backup = $d }
     }
-    catch { Write-Host "ERROR: $($_.Exception.Message)" -ForegroundColor Red }
+    catch {
+        Write-Host "ERROR: $($_.Exception.Message)" -ForegroundColor Red
+        $script:ExitCode = 1; Send-Event 'error' @{ text = $_.Exception.Message }
+    }
     finally { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
 function New-BootStick {
+    $script:ExitCode = 2
     Write-Host ''
     Write-Host 'Creates a bootable restore stick from the recovery environment of this PC.'
     Write-Host 'The stick gets 2 parts: BOOT (2 GB, for starting) and BACKUP (the rest, for the image).'
     Write-Host 'WARNING: The chosen stick is COMPLETELY ERASED!' -ForegroundColor Yellow
 
     $disks = @(Get-Disk | Where-Object { $_.BusType -eq 'USB' -and -not $_.IsSystem -and -not $_.IsBoot } | Sort-Object Number)
-    if (-not $disks) { Write-Host 'No USB drive found.' -ForegroundColor Red; return }
+    if (-not $disks) { Write-Host 'No USB drive found.' -ForegroundColor Red; $script:ExitCode = 6; return }
     Write-Host ''
     foreach ($d in $disks) { '  Disk {0}:  {1,-30} {2}' -f $d.Number, $d.FriendlyName, (Format-GB $d.Size) | Write-Host }
-    $no = (Read-Host 'Disk number of the stick').Trim()
+    $no = (Read-Answer 'bootstick.disk' 'Disk number of the stick' -Required).Trim()
     $disk = $disks | Where-Object { [string]$_.Number -eq $no } | Select-Object -First 1
-    if (-not $disk) { Write-Host "Invalid choice: '$no'." -ForegroundColor Red; return }
-    if ($disk.Size -lt 3.5GB) { Write-Host 'Stick too small (at least 4 GB, better 32-64 GB).' -ForegroundColor Red; return }
-    $ans = (Read-Host "Really erase disk $no ($($disk.FriendlyName))? Type YES").Trim()
+    if (-not $disk) { Write-Host "Invalid choice: '$no'." -ForegroundColor Red; $script:ExitCode = 6; return }
+    if ($disk.Size -lt 3.5GB) { Write-Host 'Stick too small (at least 4 GB, better 32-64 GB).' -ForegroundColor Red; $script:ExitCode = 3; return }
+    $ans = (Read-Answer 'bootstick.erase' "Really erase disk $no ($($disk.FriendlyName))? Type YES" -Required).Trim()
     if ($ans -ne 'yes') { Write-Host 'Cancelled (YES was not typed).' -ForegroundColor Yellow; return }
 
     # Does the script itself run from this stick?
@@ -1431,9 +1561,12 @@ exit
         Write-Host "Boot stick READY.  BOOT = $b   BACKUP = $d" -ForegroundColor Green
         Write-Host "The tool is now also in $d\Backup-Script."
         Write-Host "Next: option 3 (check) and option 4 (create backup) with target $d (BACKUP)."
+        $script:ExitCode = 0
+        Send-Event 'result' @{ action = 'CreateBootStick'; boot = $b; backup = $d }
     }
     catch {
         Write-Host "ERROR: $($_.Exception.Message)" -ForegroundColor Red
+        $script:ExitCode = 1; Send-Event 'error' @{ text = $_.Exception.Message }
     }
     finally {
         Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
@@ -1449,6 +1582,7 @@ function Export-Drivers {
     # Best run on the TARGET PC (if Windows still runs there) or on an identical PC.
     # Restore.cmd lets you choose the matching subfolder of \Drivers during the restore.
     Write-Host ''
+    $script:ExitCode = 2
     Write-Host 'Saves the drivers of THIS PC (WLAN, chipset, disk controller ...) to the stick.'
     Write-Host 'Useful on the TARGET PC or an identical PC - during the restore you then choose this folder.'
     $target = Select-TargetDrive
@@ -1464,18 +1598,20 @@ function Export-Drivers {
     $dest = "$($target.DriveLetter):\$DriverFolderName\$model"
     Write-Host "Device: $model"
     if (Test-Path -LiteralPath $dest) {
-        if (-not (Confirm-Yes "There are already drivers for this device in $dest. Replace them?")) { return }
+        if (-not (Confirm-Yes "There are already drivers for this device in $dest. Replace them?" -Id 'drivers.export.replace')) { return }
         Remove-Item -LiteralPath $dest -Recurse -Force
-    } elseif (-not (Confirm-Yes "Save drivers to $dest?")) { return }
+    } elseif (-not (Confirm-Yes "Save drivers to $dest?" -Id 'drivers.export.confirm' -Default 'y')) { return }
     [void][IO.Directory]::CreateDirectory($dest)
     # Exclude only the target folder (not PowerShell itself!) from virus scanning during the export
-    $skipAv = Test-YesAnswer (Read-Host 'Exclude the target folder from virus scanning during the export (faster, turned back on automatically)? (y/n)')
+    $skipAv = Test-YesAnswer (Read-Answer 'drivers.export.skipav' 'Exclude the target folder from virus scanning during the export (faster, turned back on automatically)? (y/n)' 'n')
     if ($skipAv) { Set-DefenderSkip $true @($dest) $false }
     Write-Host 'Exporting drivers (1-5 min) ...'
     try { $list = @(Export-WindowsDriver -Online -Destination $dest) }
     finally { if ($skipAv) { Set-DefenderSkip $false } }
     $size = (Get-ChildItem -LiteralPath $dest -Recurse -File | Measure-Object Length -Sum).Sum
     Write-Host ("DONE: {0} drivers, {1} in {2}" -f $list.Count, (Format-GB $size), $dest) -ForegroundColor Green
+    $script:ExitCode = 0
+    Send-Event 'result' @{ action = 'ExportDrivers'; folder = $dest; drivers = $list.Count; bytes = [int64]$size }
 }
 
 function Get-DriverProblems {
@@ -1507,7 +1643,7 @@ function Install-WUDrivers {
     if (-not $found) { Write-Host 'Windows Update has no further drivers for this PC.' -ForegroundColor Yellow; return $false }
     Write-Host "Found ($($found.Count)):"
     foreach ($u in $found) { Write-Host "  - $($u.Title)" }
-    if (-not (Confirm-Yes 'Install these drivers?')) { return $false }
+    if (-not (Confirm-Yes 'Install these drivers?' -Quiet -Id 'drivers.wu.install' -Default 'y')) { return $false }
 
     $coll = New-Object -ComObject Microsoft.Update.UpdateColl
     foreach ($u in $found) { if (-not $u.EulaAccepted) { $u.AcceptEula() }; [void]$coll.Add($u) }
@@ -1538,7 +1674,7 @@ function Repair-Drivers([switch]$Quiet) {
 
     # 1) Windows Update
     Write-Host ''
-    if (Confirm-Yes 'Search for drivers on Windows Update?') {
+    if (Confirm-Yes 'Search for drivers on Windows Update?' -Quiet -Id 'drivers.wu' -Default 'y') {
         try { $reboot = Install-WUDrivers }
         catch { Write-Host "Windows Update did not work: $($_.Exception.Message)  (internet connected?)" -ForegroundColor Red }
     }
@@ -1556,10 +1692,10 @@ function Repair-Drivers([switch]$Quiet) {
             for ($i = 0; $i -lt $subs.Count; $i++) { Write-Host ("  {0} = {1}" -f ($i + 1), $subs[$i].Name) }
             if ($subs.Count -gt 1) { Write-Host '  A = all' }
             Write-Host '  0 = none (skip)'
-            $sel = (Read-Host 'Which folder to install').Trim()
+            $sel = (Read-Answer 'drivers.folder' 'Which folder to install' '0').Trim()
             if ($sel -match '^[Aa]$' -and $subs.Count -gt 1) { $paths = @($dir) }
             elseif ($sel -match '^\d{1,5}$' -and [int]$sel -ge 1 -and [int]$sel -le $subs.Count) { $paths = @($subs[[int]$sel - 1].FullName) }
-        } elseif (Confirm-Yes "Install drivers from $dir?") { $paths = @($dir) }
+        } elseif (Confirm-Yes "Install drivers from $dir?" -Quiet -Id 'drivers.folder.confirm') { $paths = @($dir) }
         foreach ($pth in $paths) {
             Write-Host "Installing $pth (can take a few minutes) ..."
             & pnputil.exe /add-driver "$pth\*.inf" /subdirs /install | Out-Null
@@ -1586,25 +1722,132 @@ function Repair-Drivers([switch]$Quiet) {
 #  Main menu
 # ============================================================
 
-function Show-BackupStatus {
-    # Shows in the menu which backups are on connected drives
+function Get-Backups {
+    # Backups on all connected drives (read from \SystemBackup\info.txt)
     foreach ($v in @(Get-Volume | Where-Object { $_.DriveLetter } | Sort-Object DriveLetter)) {
         $info = "$($v.DriveLetter):\$BackupFolderName\info.txt"
         if (-not (Test-Path -LiteralPath $info)) { continue }
         $kv = @{}
         foreach ($l in Get-Content -LiteralPath $info -ErrorAction SilentlyContinue) { if ($l -match '^(\w+)=(.*)$') { $kv[$Matches[1]] = $Matches[2] } }
-        $extra = @(Get-Content -LiteralPath $info | Where-Object { $_ -like 'VOL=*' } | ForEach-Object { ($_ -split '[=;]')[1] + ':' })
+        $extra = @(Get-Content -LiteralPath $info | Where-Object { $_ -like 'VOL=*' } | ForEach-Object { ($_ -split '[=;]')[1] })
         $sys = if ($kv['SYS']) { $kv['SYS'] } else { 'C' }   # SYS is missing in older backups
-        $drives = (@("${sys}:") + $extra) -join ' '
         $date = if ($kv['DATE']) { $kv['DATE'] } else { $kv['DATUM'] }   # DATUM = backups of the old German version
-        $date = $date -replace '^(\d{4})-(\d\d)-(\d\d)_(\d\d)(\d\d)$', '$1-$2-$3 $4:$5'
-        Write-Host ("  Backup found on {0}: from {1}, PC {2}, drives {3}" -f $v.DriveLetter, $date, $kv['PC'], $drives) -ForegroundColor Green
+        $files = @(Get-ChildItem -LiteralPath "$($v.DriveLetter):\$BackupFolderName" -File -ErrorAction SilentlyContinue | Where-Object Name -match '^(image|data_)')
+        [pscustomobject]@{
+            Drive     = [string]$v.DriveLetter
+            Date      = ($date -replace '^(\d{4})-(\d\d)-(\d\d)_(\d\d)(\d\d)$', '$1-$2-$3 $4:$5')
+            PC        = $kv['PC']
+            Drives    = @([string]$sys) + $extra
+            NeedGB    = $kv['NEEDGB']
+            Bytes     = [int64](($files | Measure-Object Length -Sum).Sum)
+            Format    = (@($files | ForEach-Object { $_.Extension.TrimStart('.') }) | Select-Object -Unique) -join ','
+        }
     }
 }
 
+function Show-BackupStatus {
+    # Shows in the menu which backups are on connected drives
+    foreach ($bk in @(Get-Backups)) {
+        Write-Host ("  Backup found on {0}: from {1}, PC {2}, drives {3}" -f $bk.Drive, $bk.Date, $bk.PC,
+            (@($bk.Drives | ForEach-Object { "${_}:" }) -join ' ')) -ForegroundColor Green
+    }
+}
+
+function Get-DriveList {
+    # All drives with letter, for a GUI
+    $sys = [string]$env:SystemDrive[0]
+    $bk = @(Get-Backups | ForEach-Object { $_.Drive })
+    foreach ($v in @(Get-Volume | Where-Object { $_.DriveLetter -and $_.Size -gt 0 } | Sort-Object DriveLetter)) {
+        $L = [string]$v.DriveLetter
+        [pscustomobject]@{
+            Letter     = $L
+            Label      = $v.FileSystemLabel
+            FileSystem = $v.FileSystem
+            Type       = [string]$v.DriveType
+            SizeBytes  = [int64]$v.Size
+            FreeBytes  = [int64]$v.SizeRemaining
+            IsSystem   = ($L -eq $sys)
+            IsBootPart = ($v.FileSystemLabel -eq 'BOOT')
+            CanBeTarget = ($L -ne $sys -and $v.FileSystemLabel -ne 'BOOT' -and [string]$v.DriveType -in 'Removable', 'Fixed')
+            HasBackup  = ($bk -contains $L)
+        }
+    }
+}
+
+function Get-BackupEstimate([string[]]$Letters) {
+    # Same calculation as before a backup: used space, what is left out, expected image size
+    $cloud = @(Get-CloudRoots)
+    foreach ($L in $Letters) {
+        $v = Get-Volume -DriveLetter $L -ErrorAction SilentlyContinue
+        if (-not $v) { continue }
+        $isSys = ($L -eq [string]$env:SystemDrive[0])
+        $cf = @($cloud | Where-Object { $_.StartsWith("${L}:\", [StringComparison]::OrdinalIgnoreCase) })
+        $used = [int64]($v.Size - $v.SizeRemaining)
+        $skip = [int64]0
+        try { $skip = [int64](Get-SkippedSize $L $isSys $cf) } catch { }
+        $data = [math]::Max([int64]0, [int64]($used - $skip))
+        [pscustomobject]@{
+            Letter = $L; UsedBytes = $used; SkippedBytes = $skip; DataBytes = $data
+            ImageNormalBytes = [int64]($data * 0.5); ImageFastBytes = [int64]($data * 0.55); ImageEsdBytes = [int64]($data * 0.5 * 0.7)
+            CloudFolders = $cf
+        }
+    }
+}
+
+function Invoke-Action([string]$Name) {
+    # Runs ONE task without the menu (for a GUI) and ends with exit code + 'done' event:
+    # 0 OK, 1 error, 2 cancelled / not confirmed, 3 not enough space, 4 DISM error,
+    # 5 no administrator rights, 6 invalid or missing input, 7 backup missing or damaged
+    $script:ExitCode = 0
+    Remove-Item -LiteralPath $script:CancelFlag -Force -ErrorAction SilentlyContinue
+    Send-Event 'start' @{ action = $Name; version = $script:Version }
+    try {
+        switch ($Name) {
+            'ListDrives'   { Send-Event 'result' @{ action = $Name; drives = @(Get-DriveList) } }
+            'Status'       {
+                $bks = @(Get-Backups)
+                if ($bks) { Show-BackupStatus } else { Write-Host 'No backup found on the connected drives.' }
+                Send-Event 'result' @{ action = $Name; backups = $bks }
+            }
+            'PreCheck'     { Show-PreMoveCheck; Send-Event 'result' @{ action = $Name; cloudFolders = @(Get-CloudRoots); computerName = $env:COMPUTERNAME } }
+            'Estimate'     {
+                $ls = @([string]$env:SystemDrive[0]) + @(([string]$script:Answers['backup.drives']) -split '\s+' | Where-Object { $_ })
+                $est = @(Get-BackupEstimate $ls)
+                foreach ($e in $est) { Write-Host ("{0}: used {1}, backed up {2}, image normal {3} / fast {4} / ESD {5}" -f $e.Letter,
+                    (Format-GB $e.UsedBytes), (Format-GB $e.DataBytes), (Format-GB $e.ImageNormalBytes), (Format-GB $e.ImageFastBytes), (Format-GB $e.ImageEsdBytes)) }
+                Send-Event 'result' @{ action = $Name; drives = $est }
+            }
+            'DriverStatus' {
+                $dp = @(Get-DriverProblems | ForEach-Object { [pscustomobject]@{ Class = $_.Class; Name = $_.FriendlyName; InstanceId = $_.InstanceId; Status = [string]$_.Status } })
+                [void](Show-DriverProblems)
+                Send-Event 'result' @{ action = $Name; problems = $dp }
+            }
+            'Backup'          { Start-SystemBackup }
+            'Verify'          { Test-Backup }
+            'ExportDrivers'   { Export-Drivers }
+            'InstallDrivers'  { $rb = Repair-Drivers; Send-Event 'result' @{ action = $Name; rebootRequired = [bool]$rb } }
+            'AfterMove'       { Start-AfterMove; Send-Event 'result' @{ action = $Name } }
+            'CreateBootStick' { New-BootStick }
+            'UpdateBootStick' { Update-BootStick }
+        }
+    } catch {
+        if (-not $script:ExitCode) { $script:ExitCode = 1 }
+        Write-Host "ERROR: $($_.Exception.Message)" -ForegroundColor Red
+        Send-Event 'error' @{ text = $_.Exception.Message }
+    }
+    Remove-Item -LiteralPath $script:CancelFlag -Force -ErrorAction SilentlyContinue
+    Send-Event 'done' @{ action = $Name; ok = ($script:ExitCode -eq 0); exitCode = $script:ExitCode }
+    exit $script:ExitCode
+}
+
 # Remove the virus scanner exclusion / USB setting of a backup that was aborted hard
-Set-DefenderSkip $false
-Set-UsbSuspend $false
+if ($isAdmin) {
+    Set-DefenderSkip $false
+    Set-UsbSuspend $false
+}
+
+# GUI / automation: run one task without the menu
+if ($Action) { Invoke-Action $Action }
 
 while ($true) {
     Write-Host ''
