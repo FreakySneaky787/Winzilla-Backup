@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.2 – 2026-12-17 (pre-release)
 
 ### Added
 - Interface for a GUI / automation: `-Action` runs one task without questions (answers via parameters or `-AnswersJson`), `-Json` sends machine-readable events (progress in percent, log, checks, result), fixed exit codes, cancel via a flag file. List actions for the selections (`ListDisks`, `ListBigFiles`, `ListForeignApps`, `ListGhostDevices`). Without `-Action` the console menu works as before.

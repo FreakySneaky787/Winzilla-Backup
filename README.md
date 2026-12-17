@@ -1,11 +1,11 @@
 ﻿# Winzilla Backup – move Windows from an old PC to a new one
 
-**Version 0.9.1 (pre-release)** · Windows 10 / 11 · free and open source ([MIT](LICENSE))
+**Version 0.9.2 (pre-release)** · Windows 10 / 11 · free and open source ([MIT](LICENSE))
 
 Copies the complete Windows drive **C:** with all programs, users and settings into a compressed image on a USB stick or external disk, and writes it back onto a new PC. Other drives (D:, E: …) can be included. Only built-in Windows tools are used (VSS, DISM, diskpart, bcdboot) – no extra software.
 
 ## Download and start
-1. Download **`Winzilla-Backup-0.9.1.zip`** from the [latest release](https://github.com/FreakySneaky787/Winzilla-Backup/releases).
+1. Download **`Winzilla-Backup-0.9.2.zip`** from the [latest release](https://github.com/FreakySneaky787/Winzilla-Backup/releases).
 2. Right-click the ZIP → **Properties** → tick **Unblock** → OK (otherwise Windows blocks the scripts), then extract it.
 3. Double-click **`Start-Backup.bat`** and confirm the administrator prompt.
 

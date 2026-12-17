@@ -102,7 +102,7 @@ try {
         [void][SBConsole]::SetConsoleMode($hIn, [uint32](($mode -bor 0x80) -band 0xFFBF))
     }
 } catch { }
-$script:Version = '0.9.1'
+$script:Version = '0.9.2'
 $BackupFolderName = 'SystemBackup'
 $DriverFolderName = 'Drivers'
 $Fat32Limit = 4000   # MB per part file on FAT32
